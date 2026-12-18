@@ -52,7 +52,8 @@ jobs:
               sha=$(gh api "repos/$upstream/commits/$tag" -q .sha)
               jq -r '.body // ""' <<<"$src" > "$work/notes.md"
               name=$(jq -r '.name // ""' <<<"$src")
-              flags=(--target "$sha" --title "${name:-$tag}" --notes-file "$work/notes.md" --latest="$([ "$tag" = "$latest" ] && echo true || echo false)")
+              flags=(--target "$sha" --title "${name:-$tag}" --notes-file "$work/notes.md")
+              [ "$tag" = "$latest" ] && flags+=(--latest)
               [ "$(jq -r .prerelease <<<"$src")" = true ] && flags+=(--prerelease)
               gh release create "$tag" -R "$REPO" "${flags[@]}" || { echo "::error::create $tag failed"; failed=1; continue; }
               echo "created $tag"
