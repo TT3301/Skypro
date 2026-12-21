@@ -61,7 +61,6 @@ final class SkyProViewModel: ObservableObject {
 
     func start() {
         installTestLabObservers()
-        syncTestLabRunningState()
         refreshNow(forceNotify: true)
         reschedulePollTimerIfNeeded()
         scheduleAutoUpdateCheckIfNeeded()
@@ -129,9 +128,6 @@ final class SkyProViewModel: ObservableObject {
     func setWindowVisible(_ visible: Bool) {
         guard isWindowVisible != visible else { return }
         isWindowVisible = visible
-        if visible {
-            refreshNow(forceNotify: true)
-        }
         reschedulePollTimerIfNeeded()
     }
 
@@ -188,7 +184,11 @@ final class SkyProViewModel: ObservableObject {
         if vhidInputEnabled       != nextInput    { vhidInputEnabled       = nextInput;    chromeChanged = true }
         if humanizeMouseEnabled   != nextHumanize { humanizeMouseEnabled   = nextHumanize; chromeChanged = true }
         if protectedWindows       != nextProt     { protectedWindows       = nextProt }
-        syncTestLabRunningState()
+        // When hidden, workspace notifications keep the badge up to date.
+        // Recheck on display or if either subscription is unavailable.
+        if forceNotify || isWindowVisible || testerLaunchObserver == nil || testerTerminateObserver == nil {
+            syncTestLabRunningState()
+        }
 
         if chromeChanged {
             reschedulePollTimerIfNeeded()
@@ -352,8 +352,8 @@ final class SkyProViewModel: ObservableObject {
                 return .failed("http \(http.statusCode)")
             }
             let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
-            let remoteNorm = AppVersion.normalized(payload.tag_name)
-            if AppVersion.isNewer(remoteNorm, than: currentVersion) {
+            if AppVersion.isNewer(payload.tag_name, than: currentVersion) {
+                let remoteNorm = AppVersion.normalized(payload.tag_name)
                 let targetURL: URL
                 if let raw = payload.html_url,
                    let parsed = URL(string: raw),

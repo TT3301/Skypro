@@ -19,18 +19,41 @@ final class L10n: ObservableObject {
 
     @Published private(set) var setting: AppLanguageSetting
     @Published private(set) var lang: ResolvedLanguage
+    private(set) var systemAutoLabel: String
 
+    private let defaults: UserDefaults
+    private let notifications: NotificationCenter
+    private let preferredLanguages: () -> [String]
+    private var systemLanguage: ResolvedLanguage
+    private var localeObserver: NSObjectProtocol?
     var onChanged: (() -> Void)?
 
-    private init() {
-        let saved = UserDefaults.standard.string(forKey: Self.defaultsKey) ?? AppLanguageSetting.auto.rawValue
+    init(defaults: UserDefaults = .standard,
+         notifications: NotificationCenter = .default,
+         preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages }) {
+        self.defaults = defaults
+        self.notifications = notifications
+        self.preferredLanguages = preferredLanguages
+        let saved = defaults.string(forKey: Self.defaultsKey) ?? AppLanguageSetting.auto.rawValue
         let initial = AppLanguageSetting(rawValue: saved) ?? .auto
+        let system = Self.detectSystemLanguage(in: preferredLanguages())
+        self.systemLanguage = system
         self.setting = initial
-        self.lang = Self.resolve(initial)
+        let resolved = Self.resolve(initial, system: system)
+        self.lang = resolved
+        self.systemAutoLabel = Self.autoLabel(in: resolved, system: system)
+        localeObserver = notifications.addObserver(forName: NSLocale.currentLocaleDidChangeNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.systemLanguageChanged() }
+        }
     }
 
-    static func detectSystemLanguage() -> ResolvedLanguage {
-        for code in Locale.preferredLanguages {
+    deinit {
+        if let localeObserver { notifications.removeObserver(localeObserver) }
+    }
+
+    static func detectSystemLanguage(in languages: [String] = Locale.preferredLanguages) -> ResolvedLanguage {
+        for code in languages {
             let lower = code.lowercased()
             if lower.hasPrefix("zh") {
                 return .zh
@@ -42,21 +65,37 @@ final class L10n: ObservableObject {
         return .en
     }
 
-    private static func resolve(_ setting: AppLanguageSetting) -> ResolvedLanguage {
+    private static func resolve(_ setting: AppLanguageSetting, system: ResolvedLanguage) -> ResolvedLanguage {
         switch setting {
-        case .auto: return detectSystemLanguage()
+        case .auto: return system
         case .zh:   return .zh
         case .en:   return .en
         }
     }
 
+    private func systemLanguageChanged() {
+        let system = Self.detectSystemLanguage(in: preferredLanguages())
+        guard system != systemLanguage else { return }
+        let followsSystem = setting == .auto
+        if followsSystem { lang = system }
+        else { objectWillChange.send() } // Only the Auto label changes.
+        systemLanguage = system
+        systemAutoLabel = Self.autoLabel(in: lang, system: system)
+        if followsSystem { onChanged?() }
+    }
+
     func setLanguage(_ next: AppLanguageSetting) {
-        let resolved = Self.resolve(next)
-        let changed = (setting != next) || (lang != resolved)
-        guard changed else { return }
+        if next == setting {
+            if next == .auto { systemLanguageChanged() }
+            return
+        }
+        let system = next == .auto ? Self.detectSystemLanguage(in: preferredLanguages()) : systemLanguage
+        let resolved = Self.resolve(next, system: system)
         setting = next
-        lang = resolved
-        UserDefaults.standard.set(next.rawValue, forKey: Self.defaultsKey)
+        if lang != resolved { lang = resolved }
+        systemLanguage = system
+        systemAutoLabel = Self.autoLabel(in: resolved, system: system)
+        defaults.set(next.rawValue, forKey: Self.defaultsKey)
         onChanged?()
     }
 
@@ -64,9 +103,11 @@ final class L10n: ObservableObject {
         lang == .zh ? zh : en
     }
 
-    var systemAutoLabel: String {
-        let sys = Self.detectSystemLanguage() == .zh ? "中文" : "English"
-        return s("跟随系统 (\(sys))", "System (\(sys))")
+    // Rebuild only on a language change. Synchronous @Published subscribers
+    // may read the old label during willSet but cannot write it back.
+    private static func autoLabel(in language: ResolvedLanguage, system: ResolvedLanguage) -> String {
+        let name = system == .zh ? "中文" : "English"
+        return language == .zh ? "跟随系统 (\(name))" : "System (\(name))"
     }
 }
 
@@ -78,7 +119,30 @@ enum AppVersion {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.4"
     }
 
+    // Only borrow UTF-8 storage inside withUTF8. Non-ASCII tags need Swift's
+    // Character boundaries (for example a dash with a combining mark).
+    private typealias Bytes = Slice<UnsafeBufferPointer<UInt8>>
+
+    private static func asciiLabel(_ buffer: UnsafeBufferPointer<UInt8>) -> Bytes? {
+        guard buffer.allSatisfy({ $0 < 128 }) else { return nil }
+        func isSpace(_ byte: UInt8) -> Bool { byte == 32 || (9...13).contains(byte) }
+        var label = buffer[...]
+        while let first = label.first, isSpace(first) { label.removeFirst() }
+        while let last = label.last, isSpace(last) { label.removeLast() }
+        if label.first == UInt8(ascii: "v") || label.first == UInt8(ascii: "V") {
+            label.removeFirst()
+        }
+        return label.prefix { $0 != UInt8(ascii: "-") }
+    }
+
     static func normalized(_ raw: String) -> String {
+        var copy = raw
+        let ascii = copy.withUTF8 { buffer -> String? in
+            guard let label = asciiLabel(buffer) else { return nil }
+            if label.count == buffer.count { return raw }
+            return String(decoding: label, as: UTF8.self)
+        }
+        if let ascii { return ascii }
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("v") || s.hasPrefix("V") {
             s.removeFirst()
@@ -89,22 +153,46 @@ enum AppVersion {
         return s
     }
 
-    private static func parts(_ raw: String) -> [Int] {
-        normalized(raw)
-            .split(separator: ".")
-            .map { Int($0) ?? 0 }
+    // Mirror split(separator: ".").map { Int($0) ?? 0 } without materializing
+    // an array. Consume the entire component even on overflow or invalid text.
+    private static func nextNumber(_ label: inout Bytes) -> Int? {
+        let dot = UInt8(ascii: ".")
+        while label.first == dot { label.removeFirst() }
+        guard !label.isEmpty else { return nil }
+        if label.first == UInt8(ascii: "+") { label.removeFirst() }
+        var value = 0
+        var invalid = false
+        while let byte = label.first, byte != dot {
+            label.removeFirst()
+            let digit = Int(byte) - Int(UInt8(ascii: "0"))
+            let (scaled, overflow) = value.multipliedReportingOverflow(by: 10)
+            let (sum, carry) = scaled.addingReportingOverflow(digit)
+            if !(0...9).contains(digit) || overflow || carry { invalid = true }
+            value = sum
+        }
+        return invalid ? 0 : value
     }
 
     static func isNewer(_ remote: String, than local: String) -> Bool {
-        let r = parts(remote)
-        let l = parts(local)
-        let count = max(r.count, l.count)
-        guard count > 0 else { return false }
-        for i in 0..<count {
-            let rv = i < r.count ? r[i] : 0
-            let lv = i < l.count ? l[i] : 0
-            if rv != lv { return rv > lv }
+        var a = remote, b = local
+        let result: Bool? = a.withUTF8 { left in
+            b.withUTF8 { right in
+                guard var r = asciiLabel(left), var l = asciiLabel(right) else { return nil }
+                while !r.isEmpty || !l.isEmpty {
+                    let rv = nextNumber(&r) ?? 0
+                    let lv = nextNumber(&l) ?? 0
+                    if rv != lv { return rv > lv }
+                }
+                return false
+            }
         }
-        return false
+        if let result { return result }
+
+        func parts(_ raw: String) -> [Int] {
+            var numbers = normalized(raw).split(separator: ".").map { Int($0) ?? 0 }
+            while numbers.last == 0 { numbers.removeLast() }
+            return numbers
+        }
+        return parts(local).lexicographicallyPrecedes(parts(remote))
     }
 }

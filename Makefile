@@ -29,6 +29,13 @@ test: build
 		tester/tests/test_classifier.swift \
 		-o $(TESTER_BIN)
 	./$(TESTER_BIN)
+	@set -e; for name in app_version localization panel_geometry; do \
+		/usr/bin/swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors \
+			-target arm64-apple-macos13.0 -module-cache-path .build/modcache \
+			src/ui/Localization.swift src/ui/PanelGeometry.swift tests/test_$$name.swift \
+			-o .build/test_$$name; \
+		.build/test_$$name; \
+	done
 
 e2e:
 	python3 tests/run_e2e_suite.py

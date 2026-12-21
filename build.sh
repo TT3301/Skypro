@@ -58,6 +58,7 @@ swiftc -O -whole-module-optimization -swift-version 5 \
   -framework CoreGraphics \
   -framework IOKit \
   src/ui/Localization.swift \
+  src/ui/PanelGeometry.swift \
   src/ui/PermissionDockHelper.swift \
   src/ui/SkyProViewModel.swift \
   src/ui/SkyProViews.swift \
