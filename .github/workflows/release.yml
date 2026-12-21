@@ -14,65 +14,55 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: macos-15
+    outputs:
+      ver: ${{ steps.package.outputs.ver }}
+      asset_main: ${{ steps.package.outputs.asset_main }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
       - name: Show runner info
         run: uname -a && xcodebuild -version && clang --version | head -1 && swiftc --version | head -1
 
-      - name: Fetch notarized Karabiner DriverKit pkg for offline bundling
-        run: |
-          mkdir -p resources
-          PKG="resources/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg"
-          curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg" -o "$PKG"
-          pkgutil --check-signature "$PKG"
-
-      - name: Build Skypro.app (with built-in test panel)
+      - name: Build Skypro.app (with verified offline driver) and run unit tests
         env:
           CODESIGN_ID: "-"
-        run: ./build.sh
-
-      - name: Run protocol, UUID socket & tester unit tests
-        run: |
-          /usr/bin/clang -arch arm64 -O2 -Wall -Wextra -Isrc/common -framework CoreGraphics \
-            -o test_hid_protocols tests/test_hid_protocols.c
-          ./test_hid_protocols ./SkyproHIDBridge
-          swiftc -O -swift-version 5 -warnings-as-errors \
-            -target arm64-apple-macos13.0 \
-            -module-cache-path .build/modcache \
-            -framework Cocoa -framework CoreGraphics \
-            tester/src/ProcessResolver.swift \
-            tester/src/EventModels.swift \
-            tester/src/EventLogWriter.swift \
-            tester/tests/test_classifier.swift \
-            -o test_classifier
-          ./test_classifier
+        run: make test
 
       - name: Package
         id: package
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ -n "${{ inputs.tag }}" ]]; then
-            VER="${{ inputs.tag }}"
-          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${{ github.ref_name }}"
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            VER="$INPUT_TAG"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME:-}"
           else
             VER="dev-${GITHUB_SHA::7}"
+          fi
+          if [[ ! "$VER" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?|dev-[0-9a-f]{7})$ ]]; then
+            echo "ERROR: invalid release version/tag format: $VER" >&2
+            exit 1
           fi
           ASSET_MAIN="Skypro-${VER}-macOS-arm64.zip"
           ditto -c -k --keepParent Skypro.app "$ASSET_MAIN"
           codesign -dvvv Skypro.app 2>&1 || true
           codesign -dvvv Skypro.app/Contents/Helpers/SkyproTester.app 2>&1 || true
-          echo "asset_main=$ASSET_MAIN" >> "$GITHUB_OUTPUT"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
-          ls -lh "$ASSET_MAIN"
+          {
+            echo "asset_main=$ASSET_MAIN"
+            echo "ver=$VER"
+          } >> "$GITHUB_OUTPUT"
+          ls -lh -- "$ASSET_MAIN"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -80,14 +70,36 @@ jobs:
           name: Skypro-macOS-arm64
           path: ${{ steps.package.outputs.asset_main }}
 
-      - name: Publish release asset (on tag or explicit tag dispatch)
-        if: github.ref_type == 'tag' || inputs.tag != ''
+  release:
+    needs: build
+    if: github.ref_type == 'tag' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Skypro-macOS-arm64
+
+      - name: Publish release asset
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.ver }}
+          ASSET_MAIN: ${{ needs.build.outputs.asset_main }}
         run: |
-          TAG="${{ steps.package.outputs.ver }}"
-          ASSET_MAIN="${{ steps.package.outputs.asset_main }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "Skypro ${TAG}" --notes "Skypro ${TAG} — Apple Silicon macOS build (all-in-one with built-in test panel)"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: refusing to publish invalid tag: $TAG" >&2
+            exit 1
           fi
-          gh release upload "$TAG" "$ASSET_MAIN" --clobber
+          if [[ ! -f "$ASSET_MAIN" ]]; then
+            echo "ERROR: release artifact missing: $ASSET_MAIN" >&2
+            exit 1
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Skypro ${TAG}" \
+              --notes "Skypro ${TAG} — Apple Silicon macOS build (all-in-one with built-in test panel)"
+          fi
+          gh release upload "$TAG" "$ASSET_MAIN" --repo "$GITHUB_REPOSITORY" --clobber

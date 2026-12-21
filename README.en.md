@@ -34,12 +34,14 @@
 - **Strict 3-Gate Lock** — Actively requests **Screen Recording**, **Accessibility**, and **Kernel Virtual HID** on launch; stays locked until all three pass.
 - **Full UUID Path Isolation** — Every path outside `/Applications/Skypro.app` is UUID-randomized:
   - Control socket: `$TMPDIR/<uuid>.sock` (`0600`, UUID generated once on first launch)
-  - Bridge socket: `/tmp/.<uuidv4>.sock` (`0600`, UUID generated once at install time)
+  - Bridge socket: `/Library/Application Support/<uuid>/b.sock` (`0600`, root-owned UUID directory + mutual `getpeereid` UID auth)
   - App logs: `~/Library/Logs/<uuid>/<uuid>.log` (`0700` / `0600`)
   - System support, LaunchDaemons & daemon logs: randomized UUIDs at install time
 - **Architecture**: **Swift (SwiftUI) + Objective-C/C Hybrid** — Native macOS SwiftUI frontend with System Settings docked drag-to-grant permission helper, paired with a zero-overhead `-O3` Objective-C/C real-time engine.
-- **Offline Driver Bundled** — Ships with Apple-notarized `Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg` pre-bundled inside `Skypro.app/Contents/Resources/` for zero-network one-click install & complete uninstall.
-- **Built-In Test Panel** — Click **Test** in the Skypro popover to launch the embedded independent test window (single download, zero extra permissions): defaults to `sharingType = none` anti-screenshot and captures the exact clicking software name/PID + `f41 / f87 / f42 / f45` for instant before/after comparison.
+- **Dual Independent Switches, 3-State Icon & Experimental Humanized Cursor** — Independently toggle **Window Mirror** and **Kernel Virtual HID** in the popover (status bar plane shows hollow `0/2`, half-filled `1/2`, or solid `2/2`), with a single **Enable All / Pause All** menu toggle; **`⋯ → Experimental`** offers a decoupled **[Experimental] Humanized Cursor** (Bézier arc, micro-jitter, natural overshoot, off by default). Strictly obeys **"never false-kill"** (never blocks macOS volume/brightness keys or third-party IME modifier events).
+- **Built-In Lifecycle-Bound Test Panel** — Click **Test** in the popover to open the embedded independent test window (single download, zero extra permissions); the button flips to **Close Test** while active and exits automatically with Skypro.
+- **Hardened IPC & Supply Chain** — Owner-only `0600` + `getpeereid` peer-UID authentication on both control and bridge sockets; pinned **SHA-256 + Apple notarized Team ID** verification for the bundled driver `.pkg`; manifest-aware uninstall preserves pre-existing standalone Karabiner installations.
+- **Centralized macOS Compatibility Layer** — OS-version-specific policies (such as `0x4` on macOS 13–14 vs `0x5` on macOS 15+ / 26+ window capture and media-key handling) are centrally managed in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 - **Triple Anti-Stick Safety** — Physical click or `Esc` resets virtual HID immediately; idle watchdog auto-releases stuck buttons (1.5s) & keys (3.0s); clean reset on exit.
 
 ---
@@ -58,8 +60,8 @@
 
 ## Quick Start
 
-1. Download **`Skypro-v0.0.3-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
-2. Launch `Skypro.app`, grant **Screen Recording** & **Accessibility**, and click **One-Click Install** for the Kernel Virtual HID driver.
+1. Download **`Skypro-v0.0.4-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
+2. Launch `Skypro.app`, grant **Screen Recording** & **Accessibility**, and click **Install** for the Kernel Virtual HID driver.
 3. Approve the driver in **System Settings → General → Login Items & Extensions → Driver Extensions**, then click **Test** in the panel to verify anti-screenshot and kernel HID before/after yourself.
 
 If Gatekeeper warns on an ad-hoc build:
@@ -96,6 +98,18 @@ make e2e          # 32-case live E2E suite (click "Test" in Skypro first)
 
 ---
 
+## Developers & Contributors
+
+Thank you to everyone who has contributed to Skypro:
+
+- [@tu95](https://github.com/tu95) — Creator & Maintainer
+- [@sangcodex](https://github.com/sangcodex) — Driver verification & atomic cache, PR CI workflow, install/uninstall script & pipe deadlock fixes (PR #1, #2, #6, #7)
+- [@Astro0701](https://github.com/Astro0701) — macOS 15+ window-capture mirroring fix, IPC/socket hardening & core state-machine stability (PR #4)
+- [@hnzqcxy](https://github.com/hnzqcxy) (Zoss) — Restored macOS system volume & brightness key response (PR #8)
+- [@yishu-ziyu](https://github.com/yishu-ziyu) (yishu) — Pass through standard macOS Input Method synthetic events to prevent stuck virtual modifiers (PR #9)
+
+---
+
 ## Acknowledgments
 
 Skypro's Kernel Virtual HID pipeline bundles and builds upon **[Karabiner-DriverKit-VirtualHIDDevice](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice)** (`v9.0.0`), an Apple-notarized open-source macOS DriverKit virtual HID extension created by **Fumihiko Takayama ([pqrs-org](https://github.com/pqrs-org))** and generously released into the public domain. Deep gratitude to the Karabiner-Elements project for making SIP-safe kernel-level virtual HID possible on modern macOS.
@@ -104,5 +118,5 @@ Skypro's Kernel Virtual HID pipeline bundles and builds upon **[Karabiner-Driver
 
 ## Docs & License
 
-- [Kernel Virtual HID Guide](docs/KERNEL_VHID.md) · [Control Socket RPC](docs/CONTROL_API.md)
+- [macOS Compatibility Matrix](docs/COMPATIBILITY.md) · [Contributing & Design Rules](CONTRIBUTING.md) · [Kernel Virtual HID Guide](docs/KERNEL_VHID.md) · [Control Socket RPC](docs/CONTROL_API.md)
 - 100% local execution, zero telemetry. Licensed under [MIT](LICENSE).

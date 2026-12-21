@@ -369,6 +369,9 @@ final class PermissionDockController {
     private var frameCounter = 0
     private var launchGraceFrames = 0
     private var celebrating = false
+    private var celebrationTask: Task<Void, Never>?
+    private var grantPollCounter = 0
+    private let grantPollIntervalFrames = 6 // ~10 Hz TCC poll instead of 60 Hz
 
     func show(for kind: DockPermissionKind, onGranted: @escaping () -> Void) {
         dismiss()
@@ -382,6 +385,7 @@ final class PermissionDockController {
         velY = 0
         launchGraceFrames = 120 // 2s grace while System Settings comes to front
         celebrating = false
+        grantPollCounter = grantPollIntervalFrames - 1 // poll on the first tick
 
         let p = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelW, height: panelH),
@@ -429,6 +433,8 @@ final class PermissionDockController {
     }
 
     func dismiss() {
+        celebrationTask?.cancel()
+        celebrationTask = nil
         trackTimer?.invalidate()
         trackTimer = nil
         panel?.orderOut(nil)
@@ -437,26 +443,51 @@ final class PermissionDockController {
         onGrantedCallback = nil
         hasInitialPosition = false
         celebrating = false
+        grantPollCounter = 0
     }
 
     private func tick() {
         guard let kind = currentKind else { return }
 
-        if !celebrating && kind.isGranted {
-            celebrating = true
-            state.isGrantedSuccess = true
-            let cb = onGrantedCallback
-            onGrantedCallback = nil
-            cb?()
+        // Auto-dismiss once System Settings has been closed/quit so the 60Hz timer never leaks.
+        if launchGraceFrames == 0 && !celebrating && (frameCounter % 30 == 0) {
+            let settingsRunning = !NSRunningApplication
+                .runningApplications(withBundleIdentifier: "com.apple.systempreferences")
+                .filter { !$0.isTerminated }
+                .isEmpty
+            if !settingsRunning {
+                dismiss()
+                return
+            }
+        }
 
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                guard let self = self, self.celebrating else { return }
-                self.dismiss()
+        // Poll TCC state at ~10 Hz and skip while the helper is irrelevant/hidden.
+        grantPollCounter += 1
+        if grantPollCounter >= grantPollIntervalFrames {
+            grantPollCounter = 0
+            if !celebrating && isHelperRelevantForGrantPoll() && kind.isGranted {
+                celebrating = true
+                state.isGrantedSuccess = true
+                let cb = onGrantedCallback
+                onGrantedCallback = nil
+                cb?()
+
+                celebrationTask?.cancel()
+                celebrationTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    guard !Task.isCancelled, let self = self, self.celebrating else { return }
+                    self.dismiss()
+                }
             }
         }
 
         stepSpringFollow(snapImmediately: !hasInitialPosition)
+    }
+
+    private func isHelperRelevantForGrantPoll() -> Bool {
+        if launchGraceFrames > 0 { return true }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        return frontBundle == "com.apple.systempreferences" || frontBundle == "com.skypro.app"
     }
 
     private func stepSpringFollow(snapImmediately: Bool) {
@@ -465,7 +496,7 @@ final class PermissionDockController {
         if launchGraceFrames > 0 { launchGraceFrames -= 1 }
         frameCounter += 1
 
-        // Only stay visible while System Settings or SkyPro itself is active (never ghost over Terminal/IDE!)
+        // Only stay visible while System Settings or Skypro itself is active (never ghost over Terminal/IDE!)
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         let relevantAppActive = (frontBundle == "com.apple.systempreferences" || frontBundle == "com.skypro.app")
         if !relevantAppActive && launchGraceFrames == 0 {

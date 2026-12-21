@@ -2,6 +2,12 @@ import AppKit
 import Combine
 import Foundation
 
+enum MenuBarFillState: Equatable {
+    case hollow
+    case half
+    case full
+}
+
 @MainActor
 final class SkyProViewModel: ObservableObject {
     let appVersion: String = AppVersion.current
@@ -17,9 +23,11 @@ final class SkyProViewModel: ObservableObject {
 
     @Published var mirrorEnabled = true
     @Published var vhidInputEnabled = true
+    @Published var humanizeMouseEnabled = false
     @Published var protectedWindows: Int32 = 0
 
     @Published var isDriverBusy = false
+    @Published var isTestLabRunning = false
     @Published var toastMessage: String?
 
     @Published var availableUpdateVersion: String?
@@ -38,7 +46,10 @@ final class SkyProViewModel: ObservableObject {
     private var isWindowVisible = true
     private var toastClearTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
+    private var testerLaunchObserver: NSObjectProtocol?
+    private var testerTerminateObserver: NSObjectProtocol?
     private var didAutoCheckUpdates = false
+    private nonisolated static let testerBundleID = "com.skypro.tester"
     private var pollTickCount = 0
     private var screenRecAuthPending = false
     private var tccProbeInFlight = false
@@ -49,6 +60,8 @@ final class SkyProViewModel: ObservableObject {
     private var l10n: L10n { L10n.shared }
 
     func start() {
+        installTestLabObservers()
+        syncTestLabRunningState()
         refreshNow(forceNotify: true)
         reschedulePollTimerIfNeeded()
         scheduleAutoUpdateCheckIfNeeded()
@@ -60,7 +73,57 @@ final class SkyProViewModel: ObservableObject {
         currentPollInterval = 0
         toastClearTask?.cancel()
         updateTask?.cancel()
+        removeTestLabObservers()
+        closeTestLab(silent: true)
         PermissionDockController.shared.dismiss()
+    }
+
+    private func installTestLabObservers() {
+        removeTestLabObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        testerLaunchObserver = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.testerBundleID else { return }
+            Task { @MainActor [weak self] in
+                self?.syncTestLabRunningState()
+            }
+        }
+        testerTerminateObserver = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.testerBundleID else { return }
+            Task { @MainActor [weak self] in
+                self?.syncTestLabRunningState()
+            }
+        }
+    }
+
+    private func removeTestLabObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        if let obs = testerLaunchObserver {
+            nc.removeObserver(obs)
+            testerLaunchObserver = nil
+        }
+        if let obs = testerTerminateObserver {
+            nc.removeObserver(obs)
+            testerTerminateObserver = nil
+        }
+    }
+
+    func syncTestLabRunningState() {
+        let running = NSRunningApplication
+            .runningApplications(withBundleIdentifier: Self.testerBundleID)
+            .contains { !$0.isTerminated }
+        if isTestLabRunning != running {
+            isTestLabRunning = running
+        }
     }
 
     func setWindowVisible(_ visible: Bool) {
@@ -106,23 +169,26 @@ final class SkyProViewModel: ObservableObject {
         let nextMis    = (snap.vhidVersionMismatch != 0)
         let nextVHID   = (snap.vhidReady != 0)
         let nextAll    = (snap.allPrerequisitesReady != 0)
-        let nextMirror = (snap.mirrorEnabled != 0)
-        let nextInput  = (snap.vhidInputEnabled != 0)
-        let nextProt   = snap.protectedWindows
+        let nextMirror   = (snap.mirrorEnabled != 0)
+        let nextInput    = (snap.vhidInputEnabled != 0)
+        let nextHumanize = (snap.humanizeMouseEnabled != 0)
+        let nextProt     = snap.protectedWindows
 
         var chromeChanged = false
 
         // Diff-before-publish: never trigger SwiftUI redraws unless value actually changed
-        if screenRecordingReady   != nextSR     { screenRecordingReady   = nextSR }
-        if accessibilityReady     != nextAX     { accessibilityReady     = nextAX }
-        if vhidBridgeOnline       != nextOnline { vhidBridgeOnline       = nextOnline }
-        if vhidKarabinerConnected != nextConn   { vhidKarabinerConnected = nextConn }
-        if vhidVersionMismatch    != nextMis    { vhidVersionMismatch    = nextMis }
-        if vhidReady              != nextVHID   { vhidReady              = nextVHID }
-        if allReady               != nextAll    { allReady               = nextAll;    chromeChanged = true }
-        if mirrorEnabled          != nextMirror { mirrorEnabled          = nextMirror; chromeChanged = true }
-        if vhidInputEnabled       != nextInput  { vhidInputEnabled       = nextInput;  chromeChanged = true }
-        if protectedWindows       != nextProt   { protectedWindows       = nextProt }
+        if screenRecordingReady   != nextSR       { screenRecordingReady   = nextSR }
+        if accessibilityReady     != nextAX       { accessibilityReady     = nextAX }
+        if vhidBridgeOnline       != nextOnline   { vhidBridgeOnline       = nextOnline }
+        if vhidKarabinerConnected != nextConn     { vhidKarabinerConnected = nextConn }
+        if vhidVersionMismatch    != nextMis      { vhidVersionMismatch    = nextMis }
+        if vhidReady              != nextVHID     { vhidReady              = nextVHID }
+        if allReady               != nextAll      { allReady               = nextAll;      chromeChanged = true }
+        if mirrorEnabled          != nextMirror   { mirrorEnabled          = nextMirror;   chromeChanged = true }
+        if vhidInputEnabled       != nextInput    { vhidInputEnabled       = nextInput;    chromeChanged = true }
+        if humanizeMouseEnabled   != nextHumanize { humanizeMouseEnabled   = nextHumanize; chromeChanged = true }
+        if protectedWindows       != nextProt     { protectedWindows       = nextProt }
+        syncTestLabRunningState()
 
         if chromeChanged {
             reschedulePollTimerIfNeeded()
@@ -288,7 +354,16 @@ final class SkyProViewModel: ObservableObject {
             let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
             let remoteNorm = AppVersion.normalized(payload.tag_name)
             if AppVersion.isNewer(remoteNorm, than: currentVersion) {
-                let targetURL = payload.html_url.flatMap { URL(string: $0) } ?? releasesFallbackURL
+                let targetURL: URL
+                if let raw = payload.html_url,
+                   let parsed = URL(string: raw),
+                   parsed.scheme?.lowercased() == "https",
+                   parsed.host?.lowercased() == "github.com",
+                   parsed.path.hasPrefix("/tu95/Skypro/") {
+                    targetURL = parsed
+                } else {
+                    targetURL = releasesFallbackURL
+                }
                 return .updateAvailable(version: remoteNorm, url: targetURL)
             }
             return .upToDate
@@ -365,14 +440,34 @@ final class SkyProViewModel: ObservableObject {
         refreshNow(forceNotify: true)
     }
 
+    func setHumanizeMouseEnabled(_ enabled: Bool) {
+        guard allReady else { return }
+        sdCoreSetHumanizeMouseEnabled(enabled)
+        refreshNow(forceNotify: true)
+        showToast(enabled
+            ? l10n.s("已开启 [实验性] 拟人鼠标轨迹", "Enabled [Experimental] Humanized Cursor")
+            : l10n.s("已关闭 [实验性] 拟人鼠标轨迹", "Disabled [Experimental] Humanized Cursor"))
+    }
+
     var isProtectionActive: Bool {
         allReady && (mirrorEnabled || vhidInputEnabled)
+    }
+
+    var menuBarFillState: MenuBarFillState {
+        guard allReady else { return .hollow }
+        let coreCount = (mirrorEnabled ? 1 : 0) + (vhidInputEnabled ? 1 : 0)
+        if coreCount >= 2 { return .full }
+        if coreCount == 1 { return .half }
+        return .hollow
     }
 
     func setAllProtectionEnabled(_ enabled: Bool) {
         guard allReady else { return }
         sdCoreSetMirrorEnabled(enabled)
         sdCoreSetVHIDInputEnabled(enabled)
+        if !enabled && humanizeMouseEnabled {
+            sdCoreSetHumanizeMouseEnabled(false)
+        }
         refreshNow(forceNotify: true)
     }
 
@@ -382,58 +477,88 @@ final class SkyProViewModel: ObservableObject {
 
     // MARK: - Permissions (with System Settings Docked Drag Helper)
 
-    private func clearStaleTCCEntry(service: String) {
-        guard let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return }
+    private nonisolated static func shouldClearStaleTCCEntry() -> Bool {
+        // Avoid wiping a valid /Applications/Skypro.app grant if the user accidentally
+        // launched a second copy from Downloads/Desktop.
+        let canonical = URL(fileURLWithPath: "/Applications/Skypro.app").resolvingSymlinksInPath().path
+        let current = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        if current.caseInsensitiveCompare(canonical) == .orderedSame { return true }
+        return !FileManager.default.fileExists(atPath: canonical)
+    }
+
+    private nonisolated static func clearStaleTCCEntry(service: String) {
+        guard shouldClearStaleTCCEntry(),
+              let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
         p.arguments = ["reset", service, bid]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        sdCoreLogMessage("tccutil reset \(service) \(bid) rc=\(p.terminationStatus)")
+        do {
+            try p.run()
+            p.waitUntilExit()
+            sdCoreLogMessage("tccutil reset \(service) \(bid) rc=\(p.terminationStatus)")
+        } catch {
+            sdCoreLogMessage("tccutil reset \(service) failed: \(error.localizedDescription)")
+        }
     }
 
     func authorizeScreenRecording() {
         screenRecAuthPending = true
-        if !screenRecordingReady {
-            if Self.checkFreshScreenRecordingSync() {
-                autoRestartTriggered = true
-                showToast(
-                    l10n.s("屏幕录制已授权，正在重启生效…", "Screen Recording granted, restarting…"),
-                    duration: 2.0
-                )
-                restartApp()
-                return
+        let alreadyGranted = CGPreflightScreenCaptureAccess()
+        actionQueue.async { [weak self] in
+            if !alreadyGranted {
+                // Check fresh child-process TCC state first: if the user already granted permission
+                // and just hasn't restarted yet, restart immediately and never reset their grant.
+                if Self.checkFreshScreenRecordingSync() {
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.autoRestartTriggered = true
+                        self.showToast(
+                            self.l10n.s("屏幕录制已授权，正在重启生效…", "Screen Recording granted, restarting…"),
+                            duration: 2.0
+                        )
+                        self.restartApp()
+                    }
+                    return
+                }
+                Self.clearStaleTCCEntry(service: "ScreenCapture")
             }
-            clearStaleTCCEntry(service: "ScreenCapture")
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                sdCoreRequestScreenRecordingPermission()
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+                PermissionDockController.shared.show(for: .screenRecording) { [weak self] in
+                    guard let self = self else { return }
+                    self.refreshNow(forceNotify: true)
+                    self.showToast(self.l10n.s("屏幕录制权限已就绪", "Screen Recording ready"))
+                }
+                self.showToast(self.l10n.s("请把 Skypro 拖入上方列表并开启", "Drag Skypro into the list above and enable it"))
+            }
         }
-        sdCoreRequestScreenRecordingPermission()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-        PermissionDockController.shared.show(for: .screenRecording) { [weak self] in
-            guard let self = self else { return }
-            self.refreshNow(forceNotify: true)
-            self.showToast(self.l10n.s("屏幕录制权限已就绪", "Screen Recording ready"))
-        }
-        showToast(l10n.s("请把 Skypro 拖入上方列表并开启", "Drag Skypro into the list above and enable it"))
     }
 
     func authorizeAccessibility() {
-        if !accessibilityReady {
-            clearStaleTCCEntry(service: "Accessibility")
+        actionQueue.async { [weak self] in
+            if !AXIsProcessTrusted() {
+                Self.clearStaleTCCEntry(service: "Accessibility")
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                sdCoreRequestAccessibilityPermission()
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+                PermissionDockController.shared.show(for: .accessibility) { [weak self] in
+                    guard let self = self else { return }
+                    self.refreshNow(forceNotify: true)
+                    self.showToast(self.l10n.s("辅助功能权限已就绪", "Accessibility ready"))
+                }
+                self.showToast(self.l10n.s("请把 Skypro 拖入上方列表并开启", "Drag Skypro into the list above and enable it"))
+            }
         }
-        sdCoreRequestAccessibilityPermission()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-        PermissionDockController.shared.show(for: .accessibility) { [weak self] in
-            guard let self = self else { return }
-            self.refreshNow(forceNotify: true)
-            self.showToast(self.l10n.s("辅助功能权限已就绪", "Accessibility ready"))
-        }
-        showToast(l10n.s("请把 Skypro 拖入上方列表并开启", "Drag Skypro into the list above and enable it"))
     }
 
     func openDriverExtensionSettings() {
@@ -503,12 +628,15 @@ final class SkyProViewModel: ObservableObject {
             return
         }
 
-        guard let scriptPath = Self.findBundledResource("install_vhid.sh") else {
+        guard let scriptPath = Self.findBundledPrivilegedScript("install_vhid.sh") else {
             isDriverBusy = false
             showToast(l10n.s("未找到内置安装脚本 install_vhid.sh", "Bundled install_vhid.sh not found"))
             return
         }
 
+        let installArgs: [String] = vhidVersionMismatch
+            ? ["--skip-activate", "--reinstall-driver"]
+            : ["--skip-activate"]
         showToast(l10n.s("请在系统弹窗中授权安装内核驱动…", "Approve admin prompt to install kernel driver…"), duration: 15.0)
         let promptStr = l10n.s(
             "Skypro 需要管理员权限安装 Karabiner 内核虚拟 HID 驱动与后台服务",
@@ -517,7 +645,7 @@ final class SkyProViewModel: ObservableObject {
         actionQueue.async { [weak self] in
             let (rc, errStr) = Self.runPrivilegedScript(
                 scriptPath: scriptPath,
-                args: "--skip-activate",
+                args: installArgs,
                 prompt: promptStr
             )
             if rc != 0 {
@@ -555,21 +683,21 @@ final class SkyProViewModel: ObservableObject {
         guard !isDriverBusy else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = l10n.s("确认一键卸载内核虚拟 HID 驱动？", "Uninstall Kernel Virtual HID Driver?")
+        alert.messageText = l10n.s("确认卸载 Skypro 内核驱动组件？", "Uninstall Skypro Kernel Driver Components?")
         alert.informativeText = l10n.s(
             """
-            将完整停用并清理以下全部组件：
-            • Karabiner-DriverKit-VirtualHIDDevice 系统扩展
-            • 全部随机 UUID 与历史 LaunchDaemon 后台服务
+            将停用并清理 Skypro 安装的驱动组件：
+            • Skypro 的随机 UUID 与历史 LaunchDaemon 后台服务
             • 安装期 UUID 支持目录、桥接程序、Socket 与守护日志
+            • 若 Karabiner-DriverKit-VirtualHIDDevice 由 Skypro 安装，将一并停用并卸载；若检测到已有独立 Karabiner 安装，则会保留
 
             卸载后 Skypro 将锁定功能，直到重新安装内核驱动。
             """,
             """
-            This will deactivate and completely remove:
-            • Karabiner-DriverKit-VirtualHIDDevice system extension
-            • All UUID & legacy LaunchDaemons
+            This will deactivate and remove the driver components installed by Skypro:
+            • Skypro's UUID & legacy LaunchDaemons
             • UUID support directory, bridge binary, socket, and daemon logs
+            • Karabiner-DriverKit-VirtualHIDDevice is deactivated and removed only if Skypro installed it; an existing standalone Karabiner installation is preserved
 
             Skypro will lock until the kernel driver is reinstalled.
             """
@@ -578,8 +706,9 @@ final class SkyProViewModel: ObservableObject {
         alert.addButton(withTitle: l10n.s("取消", "Cancel"))
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !isDriverBusy else { return }
 
-        guard let scriptPath = Self.findBundledResource("uninstall_vhid.sh") else {
+        guard let scriptPath = Self.findBundledPrivilegedScript("uninstall_vhid.sh") else {
             showToast(l10n.s("未找到内置卸载脚本 uninstall_vhid.sh", "Bundled uninstall_vhid.sh not found"))
             return
         }
@@ -587,29 +716,35 @@ final class SkyProViewModel: ObservableObject {
         isDriverBusy = true
         sdCoreForceLockAndClearMirrors()
         refreshNow(forceNotify: true)
-        showToast(l10n.s("正在停用并彻底卸载内核驱动…", "Deactivating & uninstalling kernel driver…"), duration: 15.0)
+        showToast(l10n.s("正在卸载 Skypro 驱动组件…", "Uninstalling Skypro driver components…"), duration: 15.0)
         let promptStr = l10n.s(
-            "Skypro 需要管理员权限完整卸载内核虚拟 HID 驱动与后台服务",
-            "Skypro needs administrator privileges to uninstall the Kernel Virtual HID driver"
+            "Skypro 需要管理员权限卸载其内核虚拟 HID 驱动组件与后台服务",
+            "Skypro needs administrator privileges to uninstall its Kernel Virtual HID driver components and background services"
         )
 
         actionQueue.async { [weak self] in
-            _ = Self.runKarabinerManager("deactivate")
-            usleep(600_000)
-
+            // Pass --driver-only so in-app uninstall keeps the live app's logs, control socket,
+            // and language/update preferences intact while removing all driver & daemon components.
             let (rc, errStr) = Self.runPrivilegedScript(
                 scriptPath: scriptPath,
-                args: "--skip-deactivate",
+                args: ["--driver-only"],
                 prompt: promptStr
             )
-            sdCoreProbeVHIDNow()
+            if rc == 0 {
+                sdCoreProbeVHIDNow()
+            } else {
+                // Canceled/denied admin auth or script failure: roll back the force-lock latch
+                // so live readiness can reopen the gate if the driver is still intact.
+                sdCoreReleaseForceLock()
+                sdCoreProbeVHIDNow()
+            }
 
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.isDriverBusy = false
                 self.refreshNow(forceNotify: true)
                 if rc == 0 {
-                    self.showToast(self.l10n.s("内核驱动与全部残留已完整卸载", "Kernel driver completely uninstalled"))
+                    self.showToast(self.l10n.s("Skypro 驱动组件与残留已卸载", "Skypro driver components and leftovers removed"))
                 } else {
                     sdCoreLogMessage("one-click vhid uninstall failed rc=\(rc) err=\(errStr)")
                     let canceled = errStr.contains("-128") || errStr.contains("User canceled")
@@ -638,8 +773,8 @@ final class SkyProViewModel: ObservableObject {
                 let maxBytes: UInt64 = 64 * 1024
                 let offset = size > maxBytes ? (size - maxBytes) : 0
                 try? handle.seek(toOffset: offset)
-                if let data = try? handle.readToEnd(),
-                   let str = String(data: data, encoding: .utf8) {
+                if let data = try? handle.readToEnd(), !data.isEmpty {
+                    let str = String(decoding: data, as: UTF8.self)
                     if offset > 0, let nl = str.firstIndex(of: "\n") {
                         text = String(str[str.index(after: nl)...])
                     } else {
@@ -667,15 +802,53 @@ final class SkyProViewModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func toggleTestLab() {
+        syncTestLabRunningState()
+        if isTestLabRunning {
+            closeTestLab(silent: false)
+        } else {
+            openTestLab()
+        }
+    }
+
+    func closeTestLab(silent: Bool = false) {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.testerBundleID)
+        var closingPids: [pid_t] = []
+        for app in apps where !app.isTerminated {
+            closingPids.append(app.processIdentifier)
+            if !app.terminate() {
+                app.forceTerminate()
+            }
+        }
+        if isTestLabRunning {
+            isTestLabRunning = false
+        }
+        if !silent && !closingPids.isEmpty {
+            let pidSet = Set(closingPids)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.testerBundleID)
+                where !app.isTerminated && pidSet.contains(app.processIdentifier) {
+                    app.forceTerminate()
+                }
+                self?.syncTestLabRunningState()
+            }
+        }
+    }
+
     func openTestLab() {
+        let existing = NSRunningApplication.runningApplications(withBundleIdentifier: Self.testerBundleID)
+            .first(where: { !$0.isTerminated })
+        if let app = existing {
+            app.activate(options: [.activateIgnoringOtherApps])
+            isTestLabRunning = true
+            return
+        }
+
         let fm = FileManager.default
         let bundleURL = Bundle.main.bundleURL
-        let parentDir = bundleURL.deletingLastPathComponent()
         let candidates: [URL] = [
             bundleURL.appendingPathComponent("Contents/Helpers/SkyproTester.app"),
-            URL(fileURLWithPath: "/Applications/SkyproTester.app"),
-            parentDir.appendingPathComponent("SkyproTester.app"),
-            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("SkyproTester.app")
+            URL(fileURLWithPath: "/Applications/SkyproTester.app")
         ]
         guard let target = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else {
             showToast(l10n.s("未找到测试工具 SkyproTester.app", "SkyproTester.app not found"))
@@ -683,14 +856,24 @@ final class SkyProViewModel: ObservableObject {
         }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
+        var env: [String: String] = ["SKYPRO_PARENT_PID": String(getpid())]
         if let cSock = sdCoreControlSocketPath(), cSock[0] != 0 {
-            cfg.environment = ["SKYPRO_CONTROL_SOCK": String(cString: cSock)]
+            env["SKYPRO_CONTROL_SOCK"] = String(cString: cSock)
         }
-        NSWorkspace.shared.openApplication(at: target, configuration: cfg) { [weak self] _, err in
-            if let err = err {
-                Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+        for key in ["SKYPRO_E2E_TARGET_LOG", "SKYDRIVER_E2E_TARGET_LOG"] {
+            if let value = ProcessInfo.processInfo.environment[key], !value.isEmpty {
+                env[key] = value
+            }
+        }
+        cfg.environment = env
+        NSWorkspace.shared.openApplication(at: target, configuration: cfg) { [weak self] app, err in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if let err = err {
+                    self.syncTestLabRunningState()
                     self.showToast(self.l10n.s("启动测试窗口失败: \(err.localizedDescription)", "Failed to open Test Lab"))
+                } else if app != nil {
+                    self.isTestLabRunning = true
                 }
             }
         }
@@ -711,24 +894,24 @@ final class SkyProViewModel: ObservableObject {
 
     // MARK: - Non-Main Helpers
 
-    nonisolated static func findBundledResource(_ filename: String) -> String? {
-        if let resDir = Bundle.main.resourcePath {
-            let p = (resDir as NSString).appendingPathComponent(filename)
-            if FileManager.default.fileExists(atPath: p) { return p }
+    // Only resolve root-executed scripts strictly inside Bundle.main.resourceURL (no cwd/parent fallback,
+    // no symlink escape out of the app bundle).
+    nonisolated static func findBundledPrivilegedScript(_ filename: String) -> String? {
+        guard !filename.contains("/"), !filename.contains(".."),
+              let resURL = Bundle.main.resourceURL else { return nil }
+        let candURL = resURL.appendingPathComponent(filename)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: candURL.path) else { return nil }
+        // Refuse symlinks and verify resolved path remains strictly inside Bundle.main.resourceURL
+        if let attrs = try? fm.attributesOfItem(atPath: candURL.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return nil
         }
-        let parent = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
-        let cwd = FileManager.default.currentDirectoryPath
-        let candidates = [
-            (parent as NSString).appendingPathComponent(filename),
-            (parent as NSString).appendingPathComponent("scripts/\(filename)"),
-            (cwd as NSString).appendingPathComponent(filename),
-            (cwd as NSString).appendingPathComponent("scripts/\(filename)")
-        ]
-        for c in candidates {
-            let std = (c as NSString).standardizingPath
-            if FileManager.default.fileExists(atPath: std) { return std }
-        }
-        return nil
+        let realRes = resURL.resolvingSymlinksInPath().path
+        let realCand = candURL.resolvingSymlinksInPath().path
+        let prefix = realRes.hasSuffix("/") ? realRes : (realRes + "/")
+        guard realCand.hasPrefix(prefix) else { return nil }
+        return realCand
     }
 
     nonisolated static func runKarabinerManager(_ arg: String) -> Int32 {
@@ -753,24 +936,32 @@ final class SkyProViewModel: ObservableObject {
         }
     }
 
-    nonisolated static func runPrivilegedScript(scriptPath: String, args: String, prompt: String) -> (Int32, String) {
-        let escaped = scriptPath.replacingOccurrences(of: "'", with: "'\\''")
-        let shCmd = args.isEmpty ? "'\(escaped)'" : "'\(escaped)' \(args)"
-        let asEscaped = shCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let appleScript = "do shell script \"\(asEscaped)\" with administrator privileges with prompt \"\(prompt)\""
+    private nonisolated static func shellSingleQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 
+    nonisolated static func runPrivilegedScript(scriptPath: String, args: [String], prompt: String) -> (Int32, String) {
+        let shParts = ["/bin/bash", scriptPath] + args
+        let shCmd = shParts.map(shellSingleQuote).joined(separator: " ")
+
+        // Pass shCmd and prompt via AppleScript argv rather than string interpolation
+        // so quotes, backslashes, or newlines can never break out into AppleScript.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", appleScript]
+        p.arguments = [
+            "-e", "on run argv",
+            "-e", "do shell script (item 1 of argv) with administrator privileges with prompt (item 2 of argv)",
+            "-e", "end run",
+            "--", shCmd, prompt
+        ]
         let errPipe = Pipe()
         p.standardError = errPipe
         do {
             try p.run()
-            p.waitUntilExit()
+            // Drain stderr while osascript can still write; a full pipe prevents it from exiting.
             let data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let errStr = String(data: data, encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            let errStr = String(decoding: data, as: UTF8.self)
             return (p.terminationStatus, errStr)
         } catch {
             return (-1, error.localizedDescription)

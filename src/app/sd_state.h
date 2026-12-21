@@ -41,12 +41,29 @@ void sdSavePrefs(void);
 extern _Atomic int   gPrerequisitesReady; // 1 only when Screen Recording + AX + Kernel VHID are ALL active
 extern _Atomic int   gMirrorEnabled;
 extern _Atomic int   gInputMode;
+extern _Atomic int   gHumanizeMouse; // 1 = Bézier arc + AR(1) micro-jitter + probabilistic overshoot
 extern _Atomic pid_t gFrontmostPid;
 extern _Atomic int   gSLSOk;
 extern _Atomic int   gTapReady;
 extern _Atomic int   gTapLevel; // 0=none, 1=session, 3=annotated-single, 4=adaptive-rt
 extern _Atomic int   gAXTrusted;
 extern _Atomic int   gMirrorWindows;
+
+// Force-lock state machine, engaged when the user uninstalls the Kernel Virtual HID driver.
+//   NONE -> ARMED      sdForceLockEngage() at uninstall click (stale cached ready is ignored)
+//   ARMED -> OFFLINE   VHID unavailable observed (fresh probe or snapshot poll; only when !ready)
+//   OFFLINE -> NONE    ONLY a fresh on-demand probe (sdCoreProbeVHIDNow -> fresh=1) sees VHID ready again
+//   any -> NONE        sdForceLockRelease() explicit rollback for canceled/failed uninstall.
+#define SD_FORCE_LOCK_NONE    0
+#define SD_FORCE_LOCK_ARMED   1
+#define SD_FORCE_LOCK_OFFLINE 2
+extern _Atomic int gForceLockState;
+
+void sdForceLockEngage(void);
+void sdForceLockRelease(void);
+int  sdForceLockObserveVHIDReadyEx(int vhidReady, int fresh);
+int  sdForceLockObserveVHIDReady(int vhidReady);
+int  sdForceLockIsActive(void);
 
 // Telemetry counters
 extern _Atomic unsigned long long gCapturedFrames;

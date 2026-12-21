@@ -37,11 +37,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var clearLogBtn: NSButton!
     private var logScrollView: NSScrollView!
     private var logTextView: NSTextView!
+    private var scrollToBottomBtn: NSButton!
 
     // Runtime state
     private let logWriter = EventLogWriter()
     private var localMonitor: Any?
+    private var parentExitSource: DispatchSourceProcess?
+    private var logScrollObservers: [NSObjectProtocol] = []
     private var shooting = false
+    private var logPinnedToBottom = true
+    private var isUserScrollingLog = false
+    private var isProgrammaticLogScroll = false
+    private var pendingUnreadLogs = 0
 
     private var likeCount = 0
     private var confirmCount = 0
@@ -57,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var nonEventActions = 0
     private var logLineCount = 0
     private let maxLogLines = 800
+    private let maxPausedLogLines = 3000
 
     private var lastPointerRecord: EventRecord?
     private var lastKeyRecord: EventRecord?
@@ -70,6 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        installParentLifecycleMonitor()
         setupMainMenu()
         buildUI()
         logWriter.reset()
@@ -79,6 +89,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func installParentLifecycleMonitor() {
+        guard let pidStr = ProcessInfo.processInfo.environment["SKYPRO_PARENT_PID"],
+              let parentPid = pid_t(pidStr), parentPid > 1 else {
+            return
+        }
+        // If parent Skypro already died before launch finished, exit immediately.
+        if Darwin.kill(parentPid, 0) != 0 && errno == ESRCH {
+            NSApp.terminate(nil)
+            return
+        }
+        let src = DispatchSource.makeProcessSource(identifier: parentPid, eventMask: .exit, queue: .main)
+        src.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        src.resume()
+        parentExitSource = src
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -86,10 +114,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        parentExitSource?.cancel()
+        parentExitSource = nil
         if let mon = localMonitor {
             NSEvent.removeMonitor(mon)
             localMonitor = nil
         }
+        for obs in logScrollObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        logScrollObservers.removeAll()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -133,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         )
         window.minSize = NSSize(width: 860, height: 700)
         window.sharingType = .none
+        window.acceptsMouseMovedEvents = true
         window.isReleasedWhenClosed = false
         window.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
 
@@ -141,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         // --- Row 1 (Top): Anti-Screenshot Status + Capture Comparison + Synthetic Click Self-Test ---
         let topCard = makeCard(frame: NSRect(x: 16, y: winH - 96, width: winW - 32, height: 80))
+        topCard.autoresizingMask = [.width, .minYMargin]
         cv.addSubview(topCard)
 
         sharingBadge = makeBadge(frame: NSRect(x: 14, y: 44, width: 242, height: 24))
@@ -180,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         topCard.addSubview(statusLabel)
 
         let previewBox = NSView(frame: NSRect(x: topCard.bounds.width - 190, y: 8, width: 176, height: 64))
+        previewBox.autoresizingMask = [.minXMargin]
         previewBox.wantsLayer = true
         previewBox.layer?.cornerRadius = 6
         previewBox.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0).cgColor
@@ -205,6 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         // --- Row 2: Live Source Verdict Banner ---
         verdictBanner = NSView(frame: NSRect(x: 16, y: winH - 170, width: winW - 32, height: 64))
+        verdictBanner.autoresizingMask = [.width, .minYMargin]
         verdictBanner.wantsLayer = true
         verdictBanner.layer?.cornerRadius = 8
         verdictBanner.layer?.borderWidth = 1.4
@@ -239,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             axID: "btn_like"
         )
         btnLike.tag = 1
+        btnLike.autoresizingMask = [.minYMargin]
         cv.addSubview(btnLike)
 
         btnConfirm = makeButton(
@@ -248,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             axID: "btn_confirm"
         )
         btnConfirm.tag = 2
+        btnConfirm.autoresizingMask = [.minYMargin]
         cv.addSubview(btnConfirm)
 
         btnMenu = makeButton(
@@ -257,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             axID: "btn_menu"
         )
         btnMenu.tag = 3
+        btnMenu.autoresizingMask = [.minYMargin]
         cv.addSubview(btnMenu)
 
         let resetTargetsBtn = makeButton(
@@ -265,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(onResetMockTargets),
             axID: "btn_reset_targets"
         )
+        resetTargetsBtn.autoresizingMask = [.minYMargin]
         cv.addSubview(resetTargetsBtn)
 
         statsLabel = makeLabel(
@@ -275,10 +317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             color: NSColor(calibratedWhite: 0.78, alpha: 1.0)
         )
         statsLabel.alignment = .right
+        statsLabel.autoresizingMask = [.width, .minYMargin]
         cv.addSubview(statsLabel)
 
         // --- Row 4: Click Target Pad ---
         clickPad = ClickTargetView(frame: NSRect(x: 16, y: winH - 352, width: winW - 32, height: 124))
+        clickPad.autoresizingMask = [.width, .minYMargin]
         cv.addSubview(clickPad)
 
         // --- Row 5: Mock Text Input & Send ---
@@ -290,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             weight: .semibold,
             color: NSColor(calibratedWhite: 0.88, alpha: 1.0)
         )
+        inputPrompt.autoresizingMask = [.minYMargin]
         cv.addSubview(inputPrompt)
 
         mockInputField = NSTextField(frame: NSRect(x: 98, y: inputRowY + 3, width: 410, height: 28))
@@ -297,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         mockInputField.font = NSFont.systemFont(ofSize: 13)
         mockInputField.delegate = self
         mockInputField.setAccessibilityIdentifier("mock_input")
+        mockInputField.autoresizingMask = [.minYMargin]
         cv.addSubview(mockInputField)
 
         btnSend = makeButton(
@@ -305,6 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(onSendMessage),
             axID: "btn_send"
         )
+        btnSend.autoresizingMask = [.minYMargin]
         cv.addSubview(btnSend)
 
         btnClearInput = makeButton(
@@ -313,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(onClearInput),
             axID: "btn_clear_input"
         )
+        btnClearInput.autoresizingMask = [.minYMargin]
         cv.addSubview(btnClearInput)
 
         sentHistoryLabel = makeLabel(
@@ -323,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             color: NSColor(calibratedRed: 0.56, green: 0.84, blue: 1.0, alpha: 1.0)
         )
         sentHistoryLabel.lineBreakMode = .byTruncatingTail
+        sentHistoryLabel.autoresizingMask = [.width, .minYMargin]
         cv.addSubview(sentHistoryLabel)
 
         // --- Row 6: Log Toolbar ---
@@ -334,16 +383,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             weight: .semibold,
             color: NSColor(calibratedWhite: 0.72, alpha: 1.0)
         )
+        logHeader.autoresizingMask = [.minYMargin]
         cv.addSubview(logHeader)
 
         ignoreMoveCheck = NSButton(checkboxWithTitle: "忽略鼠标移动", target: self, action: #selector(onIgnoreMoveToggled))
         ignoreMoveCheck.frame = NSRect(x: 472, y: toolbarY + 4, width: 112, height: 20)
         ignoreMoveCheck.state = .off
+        ignoreMoveCheck.autoresizingMask = [.minYMargin]
         cv.addSubview(ignoreMoveCheck)
 
         hideUpCheck = NSButton(checkboxWithTitle: "隐藏 Up 事件", target: nil, action: nil)
         hideUpCheck.frame = NSRect(x: 590, y: toolbarY + 4, width: 112, height: 20)
         hideUpCheck.state = .off
+        hideUpCheck.autoresizingMask = [.minYMargin]
         cv.addSubview(hideUpCheck)
 
         copyLogBtn = makeButton(
@@ -352,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(onCopyLogs),
             axID: "btn_copy_log"
         )
+        copyLogBtn.autoresizingMask = [.minXMargin, .minYMargin]
         cv.addSubview(copyLogBtn)
 
         clearLogBtn = makeButton(
@@ -360,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(onClearLogs),
             axID: "btn_clear_log"
         )
+        clearLogBtn.autoresizingMask = [.minXMargin, .minYMargin]
         cv.addSubview(clearLogBtn)
 
         // --- Row 7: Scrolling Event Log ---
@@ -382,9 +436,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         logScrollView.documentView = logTextView
         cv.addSubview(logScrollView)
 
+        // Floating "Jump to Bottom" pill shown only when user scrolls up to inspect/copy logs
+        scrollToBottomBtn = NSButton(title: "↓ 回到底部", target: self, action: #selector(onJumpLogToBottom))
+        scrollToBottomBtn.frame = NSRect(x: winW - 178, y: 34, width: 146, height: 26)
+        scrollToBottomBtn.bezelStyle = .rounded
+        scrollToBottomBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        scrollToBottomBtn.autoresizingMask = [.minXMargin, .maxYMargin]
+        scrollToBottomBtn.isHidden = true
+        cv.addSubview(scrollToBottomBtn)
+
+        installLogScrollObservers()
+
         updateSharingDisplay()
         updateStatsLabel()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    private func installLogScrollObservers() {
+        logScrollView.contentView.postsBoundsChangedNotifications = true
+        let nc = NotificationCenter.default
+        // Use queue: nil (synchronous delivery on posting main thread) so isProgrammaticLogScroll
+        // guards every bounds change generated by append/trim/scrollToEndOfDocument cleanly.
+        let boundsObs = nc.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: logScrollView.contentView,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleLogScrollBoundsChanged()
+        }
+        let startObs = nc.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: logScrollView,
+            queue: nil
+        ) { [weak self] _ in
+            self?.isUserScrollingLog = true
+        }
+        let endObs = nc.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: logScrollView,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isUserScrollingLog = false
+            self.handleLogScrollBoundsChanged()
+        }
+        logScrollObservers = [boundsObs, startObs, endObs]
+    }
+
+    private func isLogScrolledNearBottom() -> Bool {
+        let clip = logScrollView.contentView
+        guard let doc = logScrollView.documentView else { return true }
+        let docH = doc.bounds.height
+        let visH = clip.bounds.height
+        if docH <= visH + 2.0 { return true }
+        let visMaxY = clip.bounds.origin.y + visH
+        return (docH - visMaxY) <= 24.0
+    }
+
+    private func updateScrollToBottomButton() {
+        if logPinnedToBottom {
+            pendingUnreadLogs = 0
+            scrollToBottomBtn.isHidden = true
+        } else {
+            scrollToBottomBtn.title = pendingUnreadLogs > 0
+                ? "↓ 回到底部 (+\(pendingUnreadLogs))"
+                : "↓ 回到底部"
+            scrollToBottomBtn.isHidden = false
+        }
+    }
+
+    private func handleLogScrollBoundsChanged() {
+        guard !isProgrammaticLogScroll else { return }
+        let atBottom = isLogScrolledNearBottom()
+        if atBottom {
+            logPinnedToBottom = true
+            pendingUnreadLogs = 0
+            trimExcessLogLinesIfAllowed(limit: maxLogLines, preserveScrollPosition: false)
+        } else {
+            logPinnedToBottom = false
+        }
+        updateScrollToBottomButton()
+    }
+
+    private func scrollLogToBottomProgrammatically() {
+        isProgrammaticLogScroll = true
+        if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
+            lm.ensureLayout(for: tc)
+        }
+        logTextView.scrollToEndOfDocument(nil)
+        isProgrammaticLogScroll = false
+    }
+
+    @objc private func onJumpLogToBottom() {
+        logPinnedToBottom = true
+        isUserScrollingLog = false
+        pendingUnreadLogs = 0
+        trimExcessLogLinesIfAllowed(limit: maxLogLines, preserveScrollPosition: false)
+        scrollLogToBottomProgrammatically()
+        updateScrollToBottomButton()
+    }
+
+    private func trimExcessLogLinesIfAllowed(limit: Int, preserveScrollPosition: Bool) {
+        guard logTextView.selectedRange().length == 0,
+              let storage = logTextView.textStorage else { return }
+        guard logLineCount > limit else { return }
+        let prevProg = isProgrammaticLogScroll
+        isProgrammaticLogScroll = true
+        let clip = logScrollView.contentView
+        let oldOrigin = clip.bounds.origin
+        let oldDocH = logScrollView.documentView?.bounds.height ?? 0
+        while logLineCount > limit {
+            let s = storage.string as NSString
+            if s.length == 0 {
+                logLineCount = 0
+                break
+            }
+            let range = s.lineRange(for: NSRange(location: 0, length: 0))
+            storage.deleteCharacters(in: range)
+            logLineCount -= 1
+        }
+        if preserveScrollPosition {
+            if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
+                lm.ensureLayout(for: tc)
+            }
+            let newDocH = logScrollView.documentView?.bounds.height ?? oldDocH
+            let delta = oldDocH - newDocH
+            if delta > 0 {
+                let adjustedY = max(0, oldOrigin.y - delta)
+                clip.setBoundsOrigin(NSPoint(x: oldOrigin.x, y: adjustedY))
+                logScrollView.reflectScrolledClipView(clip)
+            }
+        }
+        isProgrammaticLogScroll = prevProg
     }
 
     private func makeCard(frame: NSRect) -> NSView {
@@ -453,18 +636,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             NSEvent.removeMonitor(existing)
             localMonitor = nil
         }
-        var mask: NSEvent.EventTypeMask = [
+        let mask: NSEvent.EventTypeMask = [
             .leftMouseDown, .leftMouseUp,
             .rightMouseDown, .rightMouseUp,
             .otherMouseDown, .otherMouseUp,
+            .mouseMoved,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .scrollWheel,
             .keyDown, .keyUp, .flagsChanged,
             .systemDefined
         ]
-        if ignoreMoveCheck.state == .off {
-            mask.insert(.mouseMoved)
-        }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             self?.inspectIncomingEvent(event)
             return event
@@ -481,6 +662,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             t == .mouseMoved || t == .leftMouseDragged ||
             t == .rightMouseDragged || t == .otherMouseDragged
         )
+        // Always visualize live cursor trajectory inside ClickTargetView even when Move logs are muted.
+        if isMoveOrDrag, event.window === self.window, let cv = window.contentView {
+            let ptInPad = clickPad.convert(event.locationInWindow, from: cv)
+            if clickPad.bounds.contains(ptInPad) {
+                clickPad.recordTrailPoint(pointInSelf: ptInPad)
+            }
+        }
         if isMoveOrDrag && ignoreMoveCheck.state == .on {
             return
         }
@@ -890,6 +1078,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
+        var noSigPipe: Int32 = 1
+        _ = withUnsafePointer(to: &noSigPipe) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, ptr, socklen_t(MemoryLayout<Int32>.size))
+        }
         var tv = timeval(tv_sec: 4, tv_usec: 0)
         _ = withUnsafePointer(to: &tv) { ptr in
             Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
@@ -925,7 +1117,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             var total = 0
             while total < raw.count {
                 let n = Darwin.write(fd, base.advanced(by: total), raw.count - total)
-                if n <= 0 { return false }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
                 total += n
             }
             return true
@@ -936,7 +1132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         var buf = [UInt8](repeating: 0, count: 4096)
         while replyData.count < 65536 {
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             replyData.append(buf, count: n)
             if buf[0..<n].contains(0x0A) { break }
         }
@@ -1011,7 +1211,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let loadedImage: NSImage?
             if let sp = shotPath {
                 loadedImage = NSImage(contentsOfFile: sp)
-                try? FileManager.default.removeItem(atPath: sp)
+                // Only remove files strictly inside temporary directories
+                let realSp = URL(fileURLWithPath: sp).resolvingSymlinksInPath().path
+                let realTmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+                let tmpSlash = realTmp.hasSuffix("/") ? realTmp : (realTmp + "/")
+                if realSp.hasPrefix("/private/tmp/") || realSp.hasPrefix(tmpSlash) {
+                    try? FileManager.default.removeItem(atPath: realSp)
+                }
             } else {
                 loadedImage = nil
             }
@@ -1115,6 +1321,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     @objc private func onClearLogs() {
         logTextView.string = ""
         logLineCount = 0
+        logPinnedToBottom = true
+        isUserScrollingLog = false
+        pendingUnreadLogs = 0
+        updateScrollToBottomButton()
         totalEvents = 0
         passEvents = 0
         syntheticEvents = 0
@@ -1153,7 +1363,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func appendLogLine(_ line: String, color: NSColor) {
-        logWriter.appendLine(line)
+        logWriter.appendLineAsync(line)
+
+        let hasSelection = logTextView.selectedRange().length > 0
+        let mouseDownInLog: Bool = {
+            guard NSEvent.pressedMouseButtons != 0, let win = window else { return false }
+            let pt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let local = logScrollView.convert(pt, from: nil)
+            return logScrollView.bounds.contains(local)
+        }()
+        let atBottom = isLogScrolledNearBottom()
+        let shouldAutoScroll = logPinnedToBottom && !isUserScrollingLog && !hasSelection && !mouseDownInLog && atBottom
 
         let attr = NSAttributedString(
             string: line + "\n",
@@ -1162,16 +1382,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 .foregroundColor: color
             ]
         )
+
+        let prevProg = isProgrammaticLogScroll
+        isProgrammaticLogScroll = true
         if let storage = logTextView.textStorage {
             storage.append(attr)
             logLineCount += 1
-            if logLineCount > maxLogLines {
-                let s = storage.string as NSString
-                let range = s.lineRange(for: NSRange(location: 0, length: 0))
-                storage.deleteCharacters(in: range)
-                logLineCount -= 1
+            if shouldAutoScroll {
+                trimExcessLogLinesIfAllowed(limit: maxLogLines, preserveScrollPosition: false)
+            } else if logLineCount > maxPausedLogLines && !hasSelection {
+                trimExcessLogLinesIfAllowed(limit: maxPausedLogLines, preserveScrollPosition: true)
             }
         }
-        logTextView.scrollToEndOfDocument(nil)
+        if shouldAutoScroll {
+            if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
+                lm.ensureLayout(for: tc)
+            }
+            logTextView.scrollToEndOfDocument(nil)
+            isProgrammaticLogScroll = prevProg
+            if !scrollToBottomBtn.isHidden {
+                pendingUnreadLogs = 0
+                scrollToBottomBtn.isHidden = true
+            }
+        } else {
+            isProgrammaticLogScroll = prevProg
+            // Only unpin permanently if user actually scrolled away from bottom; transient click/selection
+            // pauses this append without trapping the view when the user releases at the bottom.
+            if !atBottom {
+                logPinnedToBottom = false
+                pendingUnreadLogs += 1
+                updateScrollToBottomButton()
+            }
+        }
     }
 }

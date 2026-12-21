@@ -1,6 +1,7 @@
 // sd_skylight.m — Thread-safe SkyLight private API dynamic loader
 
 #import "sd_skylight.h"
+#import "sd_macos_compat.h"
 #import "sd_state.h"
 
 #include <dlfcn.h>
@@ -64,7 +65,8 @@ CGImageRef sdSLSCaptureWindow(CGWindowID wid, CGRect bounds) {
     uint64_t w = wid;
     CGImageRef img = NULL;
     if (gSLSCapture && gSLSCid) {
-        gSLSCapture(gSLSCid, &w, true, 0x4, &img, bounds);
+        const uint32_t opts = sdMacOSSLSWindowCaptureOptions();
+        gSLSCapture(gSLSCid, &w, true, opts, &img, bounds);
     }
     return img;
 }

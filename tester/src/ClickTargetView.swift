@@ -1,9 +1,15 @@
 import Cocoa
 
 final class ClickTargetView: NSView {
+    private struct TrailPoint {
+        let point: NSPoint
+        let timestamp: CFAbsoluteTime
+    }
+
     private var markers: [ClickMarker] = []
+    private var trail: [TrailPoint] = []
     private var hitCounter = 0
-    private var lastSummary = "点击此处靶区测试：物理点击 vs 软件合成点击（实时标注命中坐标与来源软件）"
+    private var lastSummary = "点击此处靶区测试：物理点击 vs 软件合成点击（实时绘制鼠标轨迹、过冲回勾与命中来源）"
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -28,8 +34,27 @@ final class ClickTargetView: NSView {
         needsDisplay = true
     }
 
+    func recordTrailPoint(pointInSelf: NSPoint) {
+        let now = CFAbsoluteTimeGetCurrent()
+        // Start a fresh stroke if idle > 0.7s so consecutive trajectories stay crisp
+        if let last = trail.last, (now - last.timestamp) > 0.7 {
+            trail.removeAll(keepingCapacity: true)
+        }
+        if let last = trail.last {
+            let dx = pointInSelf.x - last.point.x
+            let dy = pointInSelf.y - last.point.y
+            if (dx * dx + dy * dy) < 1.0 { return }
+        }
+        trail.append(TrailPoint(point: pointInSelf, timestamp: now))
+        if trail.count > 160 {
+            trail.removeFirst(trail.count - 160)
+        }
+        needsDisplay = true
+    }
+
     func clearMarkers() {
         markers.removeAll()
+        trail.removeAll()
         hitCounter = 0
         lastSummary = "已清空靶区标记 — 等待下一次点击测试…"
         needsDisplay = true
@@ -68,6 +93,28 @@ final class ClickTargetView: NSView {
         cross.move(to: NSPoint(x: cx, y: cy - 14))
         cross.line(to: NSPoint(x: cx, y: cy + 14))
         cross.stroke()
+
+        // Draw live humanized cursor trajectory trail (fading cyan polyline + sample dots)
+        if trail.count >= 2 {
+            let total = trail.count
+            for i in 1..<total {
+                let frac = CGFloat(i) / CGFloat(total - 1)
+                let alpha = 0.14 + 0.72 * frac
+                NSColor(calibratedRed: 0.22, green: 0.82, blue: 0.96, alpha: alpha).setStroke()
+                let seg = NSBezierPath()
+                seg.lineWidth = 1.2 + 1.0 * frac
+                seg.lineCapStyle = .round
+                seg.move(to: trail[i - 1].point)
+                seg.line(to: trail[i].point)
+                seg.stroke()
+            }
+            for (i, tp) in trail.enumerated() {
+                let frac = CGFloat(i) / CGFloat(max(1, total - 1))
+                NSColor(calibratedRed: 0.55, green: 0.94, blue: 1.0, alpha: 0.25 + 0.65 * frac).setFill()
+                let r: CGFloat = 1.6
+                NSBezierPath(ovalIn: NSRect(x: tp.point.x - r, y: tp.point.y - r, width: r * 2, height: r * 2)).fill()
+            }
+        }
 
         for (i, marker) in markers.enumerated() {
             let isLatest = (i == markers.count - 1)

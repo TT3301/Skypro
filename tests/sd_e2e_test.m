@@ -5,15 +5,18 @@
 // EventSourceState, f42 userData write-lock variant, mouse/drag/scroll/keyboard/shortcut/
 // modifier/Unicode/Emoji case end-to-end against a generic test target app.
 
+#import "sd_macos_compat.h"
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/IOKitLib.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef kCGEventSystemDefined
@@ -390,6 +393,61 @@ static BOOL e2eFindWindowRect(pid_t pid, CGRect *outRect) {
     return found;
 }
 
+// Resolve the tester's event log. The E2E suite passes SKYPRO_E2E_TARGET_LOG
+// explicitly; without an override, fall back to SkyproTester's private per-user
+// default (~/Library/Logs/SkyproTester/tester_events.log), never a fixed /tmp path.
+static NSString *e2eStringFromFS(const char *s) {
+    if (!s || !s[0]) return nil;
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:s length:strlen(s)];
+}
+
+static NSString *e2eTargetLogPath(void) {
+    const char *env = getenv("SKYPRO_E2E_TARGET_LOG");
+    if (!env || !env[0]) env = getenv("SKYDRIVER_E2E_TARGET_LOG");
+    if (env && env[0]) return e2eStringFromFS(env);
+
+    NSString *home = e2eStringFromFS(getenv("HOME"));
+    if (!home) home = NSHomeDirectory();
+    return [[home stringByAppendingPathComponent:@"Library/Logs/SkyproTester"]
+                 stringByAppendingPathComponent:@"tester_events.log"];
+}
+
+static BOOL e2eUsesDefaultTargetLog(void) {
+    const char *env = getenv("SKYPRO_E2E_TARGET_LOG");
+    if (!env || !env[0]) env = getenv("SKYDRIVER_E2E_TARGET_LOG");
+    return (!env || !env[0]);
+}
+
+// Truncate the target log in place (preserving the inode for the tester's append fd),
+// refusing symlinks and enforcing owner-only 0600. Only the implicit default log
+// directory (~/Library/Logs/SkyproTester) is created/kept at 0700.
+static void e2eTruncateTargetLog(void) {
+    NSString *path = e2eTargetLogPath();
+    if (path.length == 0) return;
+
+    if (e2eUsesDefaultTargetLog()) {
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        if (dir.length == 0) return;
+        const char *fsDir = dir.fileSystemRepresentation;
+        struct stat dst;
+        if (lstat(fsDir, &dst) != 0) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            if (lstat(fsDir, &dst) != 0) return;
+        }
+        if (!S_ISDIR(dst.st_mode)) return; // symlink or non-directory: refuse
+        if ((dst.st_mode & 0777) != 0700) (void)chmod(fsDir, 0700);
+    }
+
+    int fd = open(path.fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    (void)fchmod(fd, 0600); // also tightens pre-existing files created with a looser mode
+    close(fd);
+}
+
 int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
     @autoreleasepool {
         if (logOutPath && logOutPath[0]) {
@@ -464,11 +522,7 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
         e2eMouseClick(ptClearLog, kCGMouseButtonLeft, 1, SDE2EPostHID, SDE2ESrcHID, SDE2ETagNone, targetPid, NO);
         usleep(350000);
         // 截断日志文件中清空按钮本身的点击，确保从纯 0 开始记录全部用例
-        const char *e2eLogPath = getenv("SKYPRO_E2E_TARGET_LOG");
-        if (!e2eLogPath || !*e2eLogPath) e2eLogPath = getenv("SKYDRIVER_E2E_TARGET_LOG");
-        if (!e2eLogPath || !*e2eLogPath) e2eLogPath = "/tmp/skydriver_testdemo_events.log";
-        FILE *fp = fopen(e2eLogPath, "w");
-        if (fp) fclose(fp);
+        e2eTruncateTargetLog();
         usleep(100000);
 
         int executed = 0;
@@ -627,7 +681,7 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
             e2ePost(up, SDE2EPostToPid, getpid());
             if (up) CFRelease(up);
             if (s) CFRelease(s);
-            usleep(120000);
+            usleep(380000);
             BOOL stuckAfterSplit = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
             printf("E2E_SAFETY splitMouseStuck=%d\n", stuckAfterSplit ? 1 : 0);
             fflush(stdout);
@@ -647,8 +701,8 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
             CGEventRef dn = CGEventCreateMouseEvent(s, kCGEventLeftMouseDown, ptPad1, kCGMouseButtonLeft);
             e2eApplyTag(dn, SDE2ETagSetField); e2ePost(dn, SDE2EPostHID, targetPid); if (dn) CFRelease(dn);
             if (s) CFRelease(s);
-            // Wait 1.9s for watchdog (1.5s threshold) — note in mode1, also post cleanup LeftUp after check
-            usleep(1900000);
+            // Wait 2.2s for watchdog (1.5s threshold + optional humanized move travel)
+            usleep(2200000);
             BOOL stuckAfterWatchdog = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
             printf("E2E_SAFETY orphanWatchdogStuck=%d\n", stuckAfterWatchdog ? 1 : 0);
             fflush(stdout);
@@ -663,10 +717,13 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
             executed++;
         }
 
-        // [32] SystemDefined (CGEventType 14 / NX_SYSDEFINED) synthetic events across all 4 injection paths + pre-zeroed f41/f87
+        // [31] SystemDefined (CGEventType 14 / NX_SYSDEFINED) synthetic events
+        // When AnnotatedSession intentionally excludes SystemDefined (to preserve macOS volume/brightness
+        // keys), HID & Session paths are normalized while Annotated/PostToPid intentionally bypass.
         {
+            const int pathCount = sdMacOSExcludeSystemDefinedFromAnnotatedTap() ? 2 : 4;
             SDE2EPostPath paths[4] = {SDE2EPostHID, SDE2EPostSession, SDE2EPostAnnotated, SDE2EPostToPid};
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < pathCount; i++) {
                 CGEventSourceRef s = e2eMakeSource(SDE2ESrcPrivate, SDE2ETagSetField);
                 CGEventRef ev = CGEventCreate(s);
                 CGEventSetType(ev, kCGEventSystemDefined);
@@ -707,7 +764,7 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
             e2eScroll(ptLog, kCGScrollEventUnitLine, -2, 0, SDE2EPostHID, SDE2ESrcPrivate, SDE2ETagSetField, targetPid);
             e2eKeyTap(53, 0, SDE2EPostHID, SDE2ESrcPrivate, SDE2ETagSetField, targetPid);
             e2eFlagsTap(56, 0, SDE2EPostHID, SDE2ESrcPrivate, SDE2ETagSetField, targetPid);
-            usleep(120000);
+            usleep(450000);
             atomic_store(&gSessionMonActive, 0);
             CFRunLoopRef rl = atomic_load(&gSessionMonRL);
             if (rl) CFRunLoopStop(rl);

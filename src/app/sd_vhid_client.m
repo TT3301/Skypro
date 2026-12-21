@@ -57,11 +57,13 @@ static int vhidReadExact(int fd, void *buf, size_t len) {
 }
 
 // Resolve SkyProHIDBridge's active UUID-randomized socket path via env override or install manifest
-static int resolveBridgeSocketPath(char *out, size_t cap) {
+static int resolveBridgeSocketPath(char *out, size_t cap, int *outIsEnvOverride) {
+    if (outIsEnvOverride) *outIsEnvOverride = 0;
     const char *envPath = getenv("SKYPRO_VHID_SOCK");
     if (!envPath || envPath[0] != '/') envPath = getenv("SKYDRIVER_VHID_SOCK");
     if (envPath && envPath[0] == '/' && strlen(envPath) < cap) {
         snprintf(out, cap, "%s", envPath);
+        if (outIsEnvOverride) *outIsEnvOverride = 1;
         return 0;
     }
 
@@ -80,7 +82,7 @@ static int resolveBridgeSocketPath(char *out, size_t cap) {
     }
     if (epFile[0] == '\0') return -1;
 
-    int fd = open(epFile, O_RDONLY);
+    int fd = open(epFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
     ssize_t n = read(fd, out, cap - 1);
     close(fd);
@@ -96,7 +98,8 @@ static int resolveBridgeSocketPath(char *out, size_t cap) {
 static int vhidConnectSocket(int timeoutUs) {
     struct sockaddr_un addr;
     char sockPath[sizeof(addr.sun_path)];
-    if (resolveBridgeSocketPath(sockPath, sizeof(sockPath)) != 0) {
+    int isEnvOverride = 0;
+    if (resolveBridgeSocketPath(sockPath, sizeof(sockPath), &isEnvOverride) != 0) {
         return -1;
     }
 
@@ -112,6 +115,18 @@ static int vhidConnectSocket(int timeoutUs) {
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, sockPath, strlen(sockPath) + 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    // Authenticate the bridge server peer UID: production LaunchDaemon MUST be root (uid 0).
+    // Allow same-UID only when an explicit SKYPRO_VHID_SOCK test override is in use.
+    uid_t peerUid = (uid_t)-1;
+    gid_t peerGid = (gid_t)-1;
+    if (getpeereid(fd, &peerUid, &peerGid) != 0 ||
+        (peerUid != 0 && !(isEnvOverride && peerUid == geteuid()))) {
+        sdLog("vhid client: rejected unexpected bridge server peer uid=%u (envOverride=%d)",
+              (unsigned)peerUid, isEnvOverride);
         close(fd);
         return -1;
     }
@@ -264,16 +279,30 @@ static void *vhidStatusThread(void *arg) {
     (void)arg;
     (void)pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     int wasReady = 0;
+    int healthyTicks = 0;
     while (1) {
         @autoreleasepool {
             sdVHIDProbeStatus();
             int nowReady = sdVHIDIsReady();
-            // Only query IOKit IORegistry when device IDs are missing or driver just came online
-            // (eliminates 30-60 kernel Mach IPC calls every 1.5s while healthy!)
-            if (nowReady && (!wasReady ||
+            // Feed fresh live probe into the force-lock state machine so DriverKit approval
+            // in System Settings unlocks SD_FORCE_LOCK_OFFLINE automatically without relaunching.
+            if (sdForceLockIsActive()) {
+                (void)sdForceLockObserveVHIDReadyEx(nowReady, 1);
+            }
+            // Refresh IOKit device IDs on startup/reconnect, when missing, or periodically
+            // every ~30s while healthy (6 x 5s) so sleep/wake re-enumeration never leaves
+            // gVHIDMouseDevID / gVHIDKbdDevID stale for Session f42 tunneling.
+            BOOL periodicRefresh = nowReady && (++healthyTicks >= 6);
+            if (nowReady && (!wasReady || periodicRefresh ||
                              atomic_load_explicit(&gVHIDMouseDevID, memory_order_relaxed) == 0 ||
                              atomic_load_explicit(&gVHIDKbdDevID, memory_order_relaxed) == 0)) {
                 sdVHIDRefreshRegistryIDs();
+                healthyTicks = 0;
+            }
+            if (!nowReady) {
+                healthyTicks = 0;
+                atomic_store_explicit(&gVHIDMouseDevID, 0, memory_order_relaxed);
+                atomic_store_explicit(&gVHIDKbdDevID,   0, memory_order_relaxed);
             }
             wasReady = nowReady;
             sdEventTapHealthCheck();

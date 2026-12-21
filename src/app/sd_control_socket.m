@@ -2,12 +2,14 @@
 
 #import "sd_control_socket.h"
 #import "sd_event_tap.h"
+#import "sd_hid_relay.h"
 #import "sd_mirror.h"
 #import "sd_skylight.h"
 #import "sd_state.h"
 #import "sd_vhid_client.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -149,6 +151,7 @@ static NSDictionary *sdBuildStatusDict(void) {
         @"tapReady": @(atomic_load(&gTapReady)),
         @"tapLevel": (tapLevel == 4 ? @"vhid-rt" : (tapLevel == 3 ? @"annotated-rt" : (tapLevel == 1 ? @"session-rt" : @"none"))),
         @"mode": [NSString stringWithUTF8String:sdInputModeKey(mode)],
+        @"humanizeMouse": @(atomic_load(&gHumanizeMouse)),
         @"scope": @"global",
         @"counts": @{
             @"vhidRelay": @(atomic_load(&gMode2ARelayCount)),
@@ -228,9 +231,13 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         return sdBuildStatusDict();
     }
     if ([cmd isEqualToString:@"mirror"]) {
-        if (req[@"enabled"] != nil) {
-            int on = [req[@"enabled"] boolValue] ? 1 : 0;
-            if (on && !atomic_load(&gPrerequisitesReady)) {
+        id enabledObj = req[@"enabled"];
+        if (enabledObj != nil) {
+            if (![enabledObj isKindOfClass:[NSNumber class]]) {
+                return @{@"ok": @NO, @"error": @"invalid enabled (expected boolean)"};
+            }
+            int on = [(NSNumber *)enabledObj boolValue] ? 1 : 0;
+            if (on && (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady))) {
                 return @{@"ok": @NO, @"error": @"prerequisites not ready (Screen Recording, Accessibility, and Kernel Virtual HID required)"};
             }
             atomic_store(&gMirrorEnabled, on);
@@ -251,7 +258,7 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
             sdSetInputMode(SDInputModeOff);
         } else if ([m isEqualToString:@"vhid"] || [m isEqualToString:@"on"] ||
                    [m isEqualToString:@"mode2"] || [m isEqualToString:@"mode2a"]) {
-            if (!atomic_load(&gPrerequisitesReady)) {
+            if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) {
                 return @{@"ok": @NO, @"error": @"prerequisites not ready (Screen Recording, Accessibility, and Kernel Virtual HID required)"};
             }
             sdSetInputMode(SDInputModeKarabinerVHID);
@@ -260,30 +267,96 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         }
         return @{@"ok": @YES, @"mode": [NSString stringWithUTF8String:sdInputModeKey(atomic_load(&gInputMode))]};
     }
+    if ([cmd isEqualToString:@"humanize"]) {
+        id enabledObj = req[@"enabled"];
+        if (enabledObj != nil) {
+            if (![enabledObj isKindOfClass:[NSNumber class]]) {
+                return @{@"ok": @NO, @"error": @"invalid enabled (expected boolean)"};
+            }
+            int on = [(NSNumber *)enabledObj boolValue] ? 1 : 0;
+            if (on && (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady))) {
+                return @{@"ok": @NO, @"error": @"prerequisites not ready (Screen Recording, Accessibility, and Kernel Virtual HID required)"};
+            }
+            if (on) {
+                sdRelaySeedRealCursorFromOS();
+            }
+            int prev = atomic_exchange(&gHumanizeMouse, on);
+            if (prev != on && !on && atomic_load(&gInputMode) == SDInputModeOff) {
+                sdRelayEnqueueResetAll();
+            }
+            sdSyncTapEnableForMode(atomic_load(&gInputMode));
+            sdSavePrefs();
+            sdLog("socket: humanizeMouse=%d", on);
+        }
+        return @{@"ok": @YES, @"humanizeMouse": @(atomic_load(&gHumanizeMouse))};
+    }
     if ([cmd isEqualToString:@"screenshot"]) {
-        NSString *path = req[@"path"];
-        NSString *tmpPrefix = [NSTemporaryDirectory() stringByStandardizingPath];
-        if (![path isKindOfClass:[NSString class]] || path.length == 0) {
+        id pathObj = req[@"path"];
+        if (pathObj != nil && ![pathObj isKindOfClass:[NSString class]]) {
+            return @{@"ok": @NO, @"error": @"invalid path (expected string)"};
+        }
+        id rectObj = req[@"rect"];
+        if (rectObj != nil && ![rectObj isKindOfClass:[NSString class]]) {
+            return @{@"ok": @NO, @"error": @"invalid rect (expected string)"};
+        }
+        id widObj = req[@"wid"];
+        if (widObj != nil && ![widObj isKindOfClass:[NSNumber class]]) {
+            return @{@"ok": @NO, @"error": @"invalid wid (expected number)"};
+        }
+
+        NSString *path = (NSString *)pathObj;
+        if (path.length == 0) {
             path = sdMakeTempShotPath();
         }
         NSString *std = [path stringByStandardizingPath];
-        BOOL inTmp = [std hasPrefix:@"/tmp/"] || (tmpPrefix.length > 0 && [std hasPrefix:tmpPrefix]);
-        if (!inTmp || [path containsString:@".."]) {
-            return @{@"ok": @NO, @"error": @"path must be under /tmp/ or user temp dir"};
+        if ([path containsString:@".."] || [std hasSuffix:@"/"]) {
+            return @{@"ok": @NO, @"error": @"path must be a file under /tmp/ or user temp dir"};
         }
-        NSString *rectArg = req[@"rect"];
+        // Resolve symlinks on parent directory via realpath() and ensure strict trailing '/' boundary.
+        NSString *parentDir = [std stringByDeletingLastPathComponent];
+        NSString *fileName  = [std lastPathComponent];
+        if (fileName.length == 0 || [fileName isEqualToString:@"."] || [fileName isEqualToString:@".."]) {
+            return @{@"ok": @NO, @"error": @"invalid screenshot filename"};
+        }
+        char realParent[PATH_MAX];
+        char realTmpDir[PATH_MAX];
+        if (!realpath(parentDir.fileSystemRepresentation, realParent)) {
+            return @{@"ok": @NO, @"error": @"screenshot parent directory does not exist"};
+        }
+        NSString *realParentStr = [NSString stringWithUTF8String:realParent];
+        if (![realParentStr hasSuffix:@"/"]) {
+            realParentStr = [realParentStr stringByAppendingString:@"/"];
+        }
+        BOOL allowedDir = [realParentStr hasPrefix:@"/private/tmp/"];
+        NSString *userTmp = NSTemporaryDirectory();
+        if (!allowedDir && userTmp.length > 0 && realpath(userTmp.fileSystemRepresentation, realTmpDir)) {
+            NSString *realUserTmp = [NSString stringWithUTF8String:realTmpDir];
+            if (![realUserTmp hasSuffix:@"/"]) {
+                realUserTmp = [realUserTmp stringByAppendingString:@"/"];
+            }
+            allowedDir = [realParentStr hasPrefix:realUserTmp];
+        }
+        if (!allowedDir) {
+            return @{@"ok": @NO, @"error": @"path must resolve under /tmp/ or user temp dir"};
+        }
+        NSString *safeTarget = [realParentStr stringByAppendingString:fileName];
+        struct stat stTarget;
+        if (lstat(safeTarget.fileSystemRepresentation, &stTarget) == 0 && S_ISLNK(stTarget.st_mode)) {
+            return @{@"ok": @NO, @"error": @"refusing to overwrite symlink"};
+        }
+        NSString *rectArg = (NSString *)rectObj;
         int rc = -1;
-        if ([rectArg isKindOfClass:[NSString class]] && rectArg.length > 0) {
+        if (rectArg.length > 0) {
             if (!sdIsValidRectArg(rectArg)) {
                 return @{@"ok": @NO, @"error": @"invalid rect format (expected x,y,w,h)"};
             }
-            rc = sdTakeScreenshotToPathRect(std, rectArg);
+            rc = sdTakeScreenshotToPathRect(safeTarget, rectArg);
         } else {
-            uint32_t wid = req[@"wid"] ? (uint32_t)[req[@"wid"] unsignedIntValue] : 0;
-            rc = sdTakeScreenshotToPathWid(std, wid);
+            uint32_t wid = widObj ? (uint32_t)[(NSNumber *)widObj unsignedIntValue] : 0;
+            rc = sdTakeScreenshotToPathWid(safeTarget, wid);
         }
         if (rc != 0) return @{@"ok": @NO, @"error": [NSString stringWithFormat:@"screencapture rc=%d", rc]};
-        return @{@"ok": @YES, @"path": std, @"mirror": @(atomic_load(&gMirrorEnabled)), @"mirrorWindows": @(atomic_load(&gMirrorWindows))};
+        return @{@"ok": @YES, @"path": safeTarget, @"mirror": @(atomic_load(&gMirrorEnabled)), @"mirrorWindows": @(atomic_load(&gMirrorWindows))};
     }
     if ([cmd isEqualToString:@"synth_click"]) {
         NSNumber *nx = req[@"x"];
@@ -293,8 +366,8 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         }
         double x = [nx doubleValue];
         double y = [ny doubleValue];
-        if (!isfinite(x) || !isfinite(y)) {
-            return @{@"ok": @NO, @"error": @"non-finite x/y"};
+        if (!isfinite(x) || !isfinite(y) || fabs(x) > 100000.0 || fabs(y) > 100000.0) {
+            return @{@"ok": @NO, @"error": @"invalid or out-of-range x/y"};
         }
         CGPoint pt = CGPointMake(x, y);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
@@ -378,12 +451,15 @@ static void *controlSocketThread(void *arg) {
         return NULL;
     }
 
-    NSString *sockStr = [NSString stringWithUTF8String:gControlSockPath];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        [ud setObject:sockStr forKey:@"SDControlSocketPath"];
-        [ud synchronize];
-    });
+    @autoreleasepool {
+        NSString *sockStr = [[NSString alloc] initWithUTF8String:gControlSockPath];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setObject:sockStr forKey:@"SDControlSocketPath"];
+            [ud synchronize];
+            [sockStr release];
+        });
+    }
     sdLog("control socket ready (randomized): %s", gControlSockPath);
 
     while (1) {
@@ -391,6 +467,21 @@ static void *controlSocketThread(void *arg) {
         if (c < 0) {
             if (errno == EINTR) continue;
             usleep(100000);
+            continue;
+        }
+        // Only accept same-user (or root) peers; 0600 socket is a second layer of defense.
+        uid_t peerUid = (uid_t)-1;
+        gid_t peerGid = (gid_t)-1;
+        if (getpeereid(c, &peerUid, &peerGid) != 0) {
+            sdLog("control socket: getpeereid failed, rejecting connection: %s", strerror(errno));
+            close(c);
+            continue;
+        }
+        uid_t selfUid = geteuid();
+        if (peerUid != selfUid && peerUid != 0) {
+            sdLog("control socket: rejected peer uid=%u gid=%u (allowed uid=%u or 0)",
+                  (unsigned)peerUid, (unsigned)peerGid, (unsigned)selfUid);
+            close(c);
             continue;
         }
         struct timeval tv = { 3, 0 };

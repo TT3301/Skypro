@@ -15,6 +15,8 @@ cp tester/resources/Info.plist "$HELPER_TESTER/Contents/Info.plist"
 
 echo "[1/6] Compiling Objective-C/C real-time core engine (ARM64 -O3)..."
 CORE_SRCS=(
+  src/common/sd_macos_compat.m
+  src/common/sd_human_mouse.c
   src/app/SkyProCoreBridge.m
   src/app/sd_state.m
   src/app/sd_skylight.m
@@ -28,12 +30,19 @@ CORE_SRCS=(
 
 CORE_OBJS=()
 for src in "${CORE_SRCS[@]}"; do
-  base="$(basename "$src" .m)"
+  base="$(basename "${src%.*}")"
   obj="$OBJ_DIR/${base}.o"
-  /usr/bin/clang -arch arm64 -fno-objc-arc -fblocks -O3 -mcpu=apple-m1 -mmacosx-version-min=13.0 \
-    -Wall -Wextra -Wno-unused-function -Wno-deprecated-declarations \
-    -Isrc/common -Isrc/app \
-    -c "$src" -o "$obj"
+  if [[ "$src" == *.c ]]; then
+    /usr/bin/clang -arch arm64 -O3 -mcpu=apple-m1 -mmacosx-version-min=13.0 \
+      -Wall -Wextra -Wno-unused-function -Wno-deprecated-declarations \
+      -Isrc/common -Isrc/app \
+      -c "$src" -o "$obj"
+  else
+    /usr/bin/clang -arch arm64 -fno-objc-arc -fblocks -O3 -mcpu=apple-m1 -mmacosx-version-min=13.0 \
+      -Wall -Wextra -Wno-unused-function -Wno-deprecated-declarations \
+      -Isrc/common -Isrc/app \
+      -c "$src" -o "$obj"
+  fi
   CORE_OBJS+=("$obj")
 done
 
@@ -96,27 +105,17 @@ cp scripts/install_vhid.sh "$APP/Contents/Resources/install_vhid.sh"
 cp scripts/uninstall_vhid.sh "$APP/Contents/Resources/uninstall_vhid.sh"
 chmod +x "$APP/Contents/Resources/install_vhid.sh" "$APP/Contents/Resources/uninstall_vhid.sh"
 
-PKG_NAME="Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg"
-PKG_SRC=""
-if [[ -f "resources/$PKG_NAME" ]]; then
-  PKG_SRC="resources/$PKG_NAME"
-elif [[ -f "$PKG_NAME" ]]; then
-  PKG_SRC="$PKG_NAME"
-elif [[ "${SKIP_BUNDLE_PKG:-0}" != "1" ]]; then
-  echo "Downloading notarized $PKG_NAME for offline bundling..."
-  curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/$PKG_NAME" -o "resources/$PKG_NAME"
-  PKG_SRC="resources/$PKG_NAME"
-fi
-if [[ -n "$PKG_SRC" && -f "$PKG_SRC" ]]; then
-  cp "$PKG_SRC" "$APP/Contents/Resources/$PKG_NAME"
-  echo "Bundled offline driver: $APP/Contents/Resources/$PKG_NAME"
-fi
+bash scripts/bundle_driver.sh "$APP/Contents/Resources"
 
 echo "[6/6] Signing..."
 # Open-source builds default to anonymous ad-hoc signing (-) so ZERO personal
 # certificate/name/TeamID metadata is embedded. Pass CODESIGN_ID="..." explicitly to sign with Developer ID.
 CODESIGN_ID="${CODESIGN_ID:-}"
-if [[ -n "$CODESIGN_ID" && "$CODESIGN_ID" != "-" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -qF "$CODESIGN_ID"; then
+if [[ -n "$CODESIGN_ID" && "$CODESIGN_ID" != "-" ]]; then
+  if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$CODESIGN_ID"; then
+    echo "ERROR: requested CODESIGN_ID not found in Keychain: $CODESIGN_ID" >&2
+    exit 1
+  fi
   echo "Signing with explicit identity: $CODESIGN_ID"
   codesign -f -s "$CODESIGN_ID" --options runtime SkyproHIDBridge
   codesign -f -s "$CODESIGN_ID" --options runtime "$APP/Contents/MacOS/SkyproHIDBridge"

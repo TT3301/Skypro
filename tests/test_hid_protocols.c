@@ -4,8 +4,11 @@
 //   2) SkyproHIDBridge <-> Mock Karabiner v9.0.0 unix_domain_stream live socket loopback
 //      (explicit socket: status, pointing, keyboard, reset, invalid magic, half-close handling)
 //   3) SkyproHIDBridge randomized per-launch socket generation + endpoint discovery + clean shutdown
+//   4) Bridge socket/endpoint are 0600 and --allow-uid rejects peers with a different uid
+//   5) Input-method sender path filter (macOS standard Input Methods directories)
 
 #include "sd_hid_keymap.h"
+#include "sd_input_filter.h"
 #include "sd_vhid_proto.h"
 
 #include <assert.h>
@@ -199,13 +202,67 @@ static int connectUnixWithRetry(const char *path) {
     return -1;
 }
 
+static int statWithRetry(const char *path, struct stat *out) {
+    for (int i = 0; i < 40; i++) {
+        if (stat(path, out) == 0) return 0;
+        usleep(50000);
+    }
+    return -1;
+}
+
+static void assertPrivateFileMode(const char *path, const char *label) {
+    struct stat st;
+    if (statWithRetry(path, &st) != 0) {
+        fprintf(stderr, "assertPrivateFileMode: %s missing at %s\n", label, path);
+        assert(0);
+    }
+    if ((st.st_mode & 0777) != 0600) {
+        fprintf(stderr, "assertPrivateFileMode: %s at %s has mode %04o (expected 0600)\n",
+                label, path, (unsigned)(st.st_mode & 0777));
+        assert(0);
+    }
+}
+
+static void assertFileOwnerUid(const char *path, const char *label, uid_t expectedUid) {
+    struct stat st;
+    if (statWithRetry(path, &st) != 0) {
+        fprintf(stderr, "assertFileOwnerUid: %s missing at %s\n", label, path);
+        assert(0);
+    }
+    if (st.st_uid != expectedUid) {
+        fprintf(stderr, "assertFileOwnerUid: %s at %s is owned by uid %u (expected %u)\n",
+                label, path, (unsigned)st.st_uid, (unsigned)expectedUid);
+        assert(0);
+    }
+}
+
+// Create a private (0700) per-run fixture directory, analogous to tempfile.mkdtemp().
+// Never reuse predictable fixed paths in shared /tmp.
+static int makePrivateTestDir(char *dir, size_t cap) {
+    const char *tmp = getenv("TMPDIR");
+    const char *bases[2] = { (tmp && tmp[0] == '/') ? tmp : NULL, "/tmp" };
+    const size_t sunMax = sizeof(((struct sockaddr_un *)0)->sun_path);
+    for (int i = 0; i < 2; i++) {
+        const char *base = bases[i];
+        if (!base) continue;
+        size_t blen = strlen(base);
+        const char *sep = (blen > 0 && base[blen - 1] == '/') ? "" : "/";
+        int n = snprintf(dir, cap, "%s%sskypro_hid_test.XXXXXX", base, sep);
+        // Leave room for "/ep.txt" plus NUL within sockaddr_un.sun_path.
+        if (n < 0 || (size_t)n >= cap || (size_t)n + 10 > sunMax) continue;
+        if (mkdtemp(dir) != NULL) return 0;
+    }
+    return -1;
+}
+
 // ---------------- Test 2: Explicit Bridge Socket Loopback ----------------
 static void test_karabiner_bridge_loopback(const char *bridgeBin) {
-    char ksock[100], bsock[100], epfile[100], blog[100];
-    snprintf(ksock,  sizeof(ksock),  "/tmp/sp_mock_karabiner_%d.sock", (int)getpid());
-    snprintf(bsock,  sizeof(bsock),  "/tmp/sp_mock_bridge_%d.sock", (int)getpid());
-    snprintf(epfile, sizeof(epfile), "/tmp/sp_mock_ep_%d.txt", (int)getpid());
-    snprintf(blog,   sizeof(blog),   "/tmp/sp_mock_bridge_%d.log", (int)getpid());
+    char dir[160], ksock[128], bsock[128], epfile[128], blog[128];
+    assert(makePrivateTestDir(dir, sizeof(dir)) == 0);
+    snprintf(ksock,  sizeof(ksock),  "%s/k.sock", dir);
+    snprintf(bsock,  sizeof(bsock),  "%s/b.sock", dir);
+    snprintf(epfile, sizeof(epfile), "%s/ep.txt", dir);
+    snprintf(blog,   sizeof(blog),   "%s/b.log", dir);
     unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog);
 
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -226,17 +283,32 @@ static void test_karabiner_bridge_loopback(const char *bridgeBin) {
     pid_t cpid = fork();
     assert(cpid >= 0);
     if (cpid == 0) {
-        execl(bridgeBin, bridgeBin,
-              "--karabiner-sock", ksock,
-              "--bridge-sock", bsock,
-              "--endpoint-file", epfile,
-              "--log", blog,
-              (char *)NULL);
+        if (geteuid() == 0) {
+            // Running tests as root: explicitly allow uid 0 (default would be the /dev/console owner).
+            execl(bridgeBin, bridgeBin,
+                  "--karabiner-sock", ksock,
+                  "--bridge-sock", bsock,
+                  "--endpoint-file", epfile,
+                  "--log", blog,
+                  "--allow-uid", "0",
+                  (char *)NULL);
+        } else {
+            execl(bridgeBin, bridgeBin,
+                  "--karabiner-sock", ksock,
+                  "--bridge-sock", bsock,
+                  "--endpoint-file", epfile,
+                  "--log", blog,
+                  (char *)NULL);
+        }
         _exit(127);
     }
 
     int bfd = connectUnixWithRetry(bsock);
     assert(bfd >= 0);
+
+    // Bridge socket and endpoint file must be owner-only (0600).
+    assertPrivateFileMode(bsock, "bridge socket");
+    assertPrivateFileMode(epfile, "endpoint file");
 
     SDBridgeReply rep;
     memset(&rep, 0, sizeof(rep));
@@ -316,15 +388,17 @@ static void test_karabiner_bridge_loopback(const char *bridgeBin) {
     pthread_join(sth, NULL);
     close(lfd);
     unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog);
+    rmdir(dir);
     printf("[PASS] Test 2: SkyproHIDBridge <-> Mock Karabiner v9.0.0 live socket loopback\n");
 }
 
 // ---------------- Test 3: Randomized Per-Launch Bridge Socket & Endpoint Discovery ----------------
 static void test_randomized_bridge_socket(const char *bridgeBin) {
-    char ksock[100], epfile[100], blog[100];
-    snprintf(ksock,  sizeof(ksock),  "/tmp/sp_rand_k_%d.sock", (int)getpid());
-    snprintf(epfile, sizeof(epfile), "/tmp/sp_rand_ep_%d.txt", (int)getpid());
-    snprintf(blog,   sizeof(blog),   "/tmp/sp_rand_b_%d.log", (int)getpid());
+    char dir[160], ksock[128], epfile[128], blog[128];
+    assert(makePrivateTestDir(dir, sizeof(dir)) == 0);
+    snprintf(ksock,  sizeof(ksock),  "%s/k.sock", dir);
+    snprintf(epfile, sizeof(epfile), "%s/ep.txt", dir);
+    snprintf(blog,   sizeof(blog),   "%s/b.log", dir);
     unlink(ksock); unlink(epfile); unlink(blog);
 
     char sockPath1[128] = {0}, sockPath2[128] = {0};
@@ -332,11 +406,21 @@ static void test_randomized_bridge_socket(const char *bridgeBin) {
         pid_t cpid = fork();
         assert(cpid >= 0);
         if (cpid == 0) {
-            execl(bridgeBin, bridgeBin,
-                  "--karabiner-sock", ksock,
-                  "--endpoint-file", epfile,
-                  "--log", blog,
-                  (char *)NULL);
+            if (geteuid() == 0) {
+                // Running tests as root: explicitly allow uid 0 (default would be the /dev/console owner).
+                execl(bridgeBin, bridgeBin,
+                      "--karabiner-sock", ksock,
+                      "--endpoint-file", epfile,
+                      "--log", blog,
+                      "--allow-uid", "0",
+                      (char *)NULL);
+            } else {
+                execl(bridgeBin, bridgeBin,
+                      "--karabiner-sock", ksock,
+                      "--endpoint-file", epfile,
+                      "--log", blog,
+                      (char *)NULL);
+            }
             _exit(127);
         }
 
@@ -356,6 +440,8 @@ static void test_randomized_bridge_socket(const char *bridgeBin) {
             usleep(50000);
         }
         // Verify strict UUIDv4 hidden socket path: /tmp/.xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx.sock (47 chars)
+        assertPrivateFileMode(epfile, "endpoint file");
+        assertPrivateFileMode(discovered, "randomized bridge socket");
         assert(strncmp(discovered, "/tmp/.", 6) == 0);
         assert(strlen(discovered) == 47);
         assert(strcmp(discovered + 42, ".sock") == 0);
@@ -389,16 +475,156 @@ static void test_randomized_bridge_socket(const char *bridgeBin) {
 
     // Two launches MUST produce distinct randomized socket paths
     assert(strcmp(sockPath1, sockPath2) != 0);
-    unlink(blog);
+    unlink(ksock); unlink(blog);
+    rmdir(dir);
     printf("[PASS] Test 3: Randomized per-launch bridge socket (%s != %s) & clean teardown\n",
            sockPath1, sockPath2);
 }
 
+// ---------------- Test 4: --allow-uid Peer UID Enforcement ----------------
+static void test_allow_uid_rejection(const char *bridgeBin) {
+    char dir[160], ksock[128], bsock[128], epfile[128], blog[128];
+    assert(makePrivateTestDir(dir, sizeof(dir)) == 0);
+    snprintf(ksock,  sizeof(ksock),  "%s/k.sock", dir);
+    snprintf(bsock,  sizeof(bsock),  "%s/b.sock", dir);
+    snprintf(epfile, sizeof(epfile), "%s/ep.txt", dir);
+    snprintf(blog,   sizeof(blog),   "%s/b.log", dir);
+    unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog);
+
+    unsigned long long currentUid = (unsigned long long)geteuid();
+    unsigned long long otherUid = (currentUid == 0xFFFFFFFFULL) ? 1ULL : currentUid + 1ULL;
+    char allowUidArg[32];
+    snprintf(allowUidArg, sizeof(allowUidArg), "%llu", otherUid);
+
+    pid_t cpid = fork();
+    assert(cpid >= 0);
+    if (cpid == 0) {
+        execl(bridgeBin, bridgeBin,
+              "--karabiner-sock", ksock,
+              "--bridge-sock", bsock,
+              "--endpoint-file", epfile,
+              "--log", blog,
+              "--allow-uid", allowUidArg,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    int bfd = connectUnixWithRetry(bsock);
+    if (bfd < 0) {
+        kill(cpid, SIGTERM);
+        waitpid(cpid, NULL, 0);
+        unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog); rmdir(dir);
+        assert(bfd >= 0);
+    }
+
+    assertPrivateFileMode(bsock, "bridge socket");
+    assertPrivateFileMode(epfile, "endpoint file");
+
+    if (geteuid() == 0) {
+        // Root runs the bridge and chowns socket + endpoint to --allow-uid. Assert the
+        // ownership directly so a broken chown/--allow-uid parse cannot still pass via the
+        // default /dev/console-owner rejection path (which also rejects root).
+        assertFileOwnerUid(bsock, "bridge socket", (uid_t)otherUid);
+        assertFileOwnerUid(epfile, "endpoint file", (uid_t)otherUid);
+    }
+
+    // Bound the exchange so a buggy bridge can never hang the test suite.
+    struct timeval tv = { 0, 500000 };
+    setsockopt(bfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(bfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    SDBridgeRequest req;
+    memset(&req, 0, sizeof(req));
+    req.magic = SD_BRIDGE_MAGIC;
+    req.op = SD_BRIDGE_OP_STATUS;
+
+    int rejected = 0;
+    if (writeAll(bfd, &req, sizeof(req)) != 0) {
+        rejected = 1; // peer closed before/during write
+    } else {
+        uint8_t buf[sizeof(SDBridgeReply)];
+        ssize_t n;
+        do {
+            n = read(bfd, buf, sizeof(buf));
+        } while (n < 0 && errno == EINTR);
+        if (n == 0) {
+            rejected = 1; // EOF from bridge close()
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            rejected = 1; // ECONNRESET / EPIPE etc.
+        }
+    }
+    if (!rejected) {
+        close(bfd);
+        kill(cpid, SIGTERM);
+        waitpid(cpid, NULL, 0);
+        unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog); rmdir(dir);
+        fprintf(stderr, "Test 4: mismatched peer uid %llu was not rejected by --allow-uid %llu\n",
+                currentUid, otherUid);
+        assert(0);
+    }
+
+    // Confirm the rejection came from the bridge's peer-uid check.
+    int sawRejectLog = 0;
+    for (int i = 0; i < 40 && !sawRejectLog; i++) {
+        int lf = open(blog, O_RDONLY);
+        if (lf >= 0) {
+            char logBuf[8192];
+            ssize_t n = read(lf, logBuf, sizeof(logBuf) - 1);
+            close(lf);
+            if (n > 0) {
+                logBuf[n] = '\0';
+                if (strstr(logBuf, "rejecting bridge client") != NULL) sawRejectLog = 1;
+            }
+        }
+        if (!sawRejectLog) usleep(50000);
+    }
+    if (!sawRejectLog) {
+        close(bfd);
+        kill(cpid, SIGTERM);
+        waitpid(cpid, NULL, 0);
+        unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog); rmdir(dir);
+        fprintf(stderr, "Test 4: bridge log did not record the peer-uid rejection\n");
+        assert(0);
+    }
+
+    close(bfd);
+    kill(cpid, SIGTERM);
+    int ws = 0;
+    waitpid(cpid, &ws, 0);
+    unlink(ksock); unlink(bsock); unlink(epfile); unlink(blog); rmdir(dir);
+    printf("[PASS] Test 4: --allow-uid rejects mismatched peer uid (%llu != %llu)\n",
+           currentUid, otherUid);
+}
+
+// ---------------- Test 5: Input Method Path Filter ----------------
+static void test_input_method_filter(void) {
+    // Positive standard macOS Input Methods bundle paths
+    assert(sdIsInputMethodPath("/Library/Input Methods/CustomIME.app/Contents/MacOS/CustomIME") == 1);
+    assert(sdIsInputMethodPath("/System/Library/Input Methods/SCIM.app/Contents/MacOS/SCIM") == 1);
+    assert(sdIsInputMethodPath("/Users/alice/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel") == 1);
+
+    // Counterexamples: empty, spoofed sibling dirs, empty username, path traversal, regular apps
+    assert(sdIsInputMethodPath(NULL) == 0);
+    assert(sdIsInputMethodPath("") == 0);
+    assert(sdIsInputMethodPath("/Library/Input Methods/") == 0);
+    assert(sdIsInputMethodPath("/System/Library/Input Methods/") == 0);
+    assert(sdIsInputMethodPath("/Users//Library/Input Methods/Fake.app/Contents/MacOS/Fake") == 0);
+    assert(sdIsInputMethodPath("/Library/Input Methods/../Applications/Fake.app/Contents/MacOS/Fake") == 0);
+    assert(sdIsInputMethodPath("/Library/Input Methods/..") == 0);
+    assert(sdIsInputMethodPath("/Library/Input MethodsEvil/FakeIME.app/Contents/MacOS/FakeIME") == 0);
+    assert(sdIsInputMethodPath("/Users/alice/evil/Library/Input Methods/Fake.app/Contents/MacOS/Fake") == 0);
+    assert(sdIsInputMethodPath("/Applications/ExampleAgent.app/Contents/MacOS/Helper") == 0);
+    printf("[PASS] Test 5: Input-method path filter\n");
+}
+
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     const char *bridgeBin = (argc > 1) ? argv[1] : "./SkyproHIDBridge";
     test_keymap();
     test_karabiner_bridge_loopback(bridgeBin);
     test_randomized_bridge_socket(bridgeBin);
+    test_allow_uid_rejection(bridgeBin);
+    test_input_method_filter();
     printf("ALL SKYPRO HID PROTOCOL & RANDOMIZED SOCKET TESTS PASSED!\n");
     return 0;
 }

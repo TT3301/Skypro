@@ -36,8 +36,9 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var lastPanelShownTime: TimeInterval = 0
     private var lastPanelHiddenTime: TimeInterval = 0
 
-    // Menu bar icon assets: hollow outline (inactive) + solid black filled (active), zero timers!
+    // Menu bar icon assets: hollow outline (0/2) + half filled (1/2) + solid black filled (2/2), zero timers!
     private var idleMenuBarIcon: NSImage?
+    private var halfFilledMenuBarIcon: NSImage?
     private var activeSolidMenuBarIcon: NSImage?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -196,9 +197,9 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         hideAnchoredPanel()
     }
 
-    // MARK: - Menu Bar Icon (Larger Crisp Hollow Outline Idle / Solid Black Filled Active)
+    // MARK: - Menu Bar Icon (Hollow 0/2 · Half-Filled 1/2 · Solid Black 2/2)
 
-    private func drawPilotPlaneIcon(solidFilled: Bool) -> NSImage {
+    private func drawPilotPlaneIcon(fillState: MenuBarFillState) -> NSImage {
         let img = NSImage(size: NSSize(width: 22, height: 17), flipped: false) { dstRect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             let rect = dstRect.insetBy(dx: 0.6, dy: 0.6)
@@ -214,18 +215,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 return CGPoint(x: ox + (1.0 - ux) * w, y: oy + uy * h)
             }
 
-            ctx.saveGState()
-            ctx.setAllowsAntialiasing(true)
-            ctx.setShouldAntialias(true)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setStrokeColor(NSColor.black.cgColor)
-
-            let lw: CGFloat   = 1.30
-            let thin: CGFloat = 1.12
-
-            if solidFilled {
+            func drawSolidFillShapes() {
                 // 1) Solid filled fuselage
                 ctx.beginPath()
                 ctx.move(to: pt(0.60, 0.50))
@@ -252,6 +242,31 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 ctx.beginPath()
                 ctx.addArc(center: pt(0.49, 0.675), radius: 1.95, startAngle: 0, endAngle: .pi * 2, clockwise: false)
                 ctx.fillPath()
+            }
+
+            ctx.saveGState()
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setStrokeColor(NSColor.black.cgColor)
+
+            let lw: CGFloat   = 1.30
+            let thin: CGFloat = 1.12
+
+            switch fillState {
+            case .hollow:
+                break
+            case .half:
+                // Exact 50/50 vertical clip right through the airplane's midline (front half solid, rear half hollow)
+                ctx.saveGState()
+                let splitX = round(pt(0.49, 0.5).x * 2.0) / 2.0
+                ctx.clip(to: CGRect(x: dstRect.minX, y: dstRect.minY, width: splitX - dstRect.minX, height: dstRect.height))
+                drawSolidFillShapes()
+                ctx.restoreGState()
+            case .full:
+                drawSolidFillShapes()
             }
 
             // Crisp outer line-art strokes (fuselage, wing, propeller, pilot, scarf)
@@ -308,12 +323,18 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func prepareMenuBarIcons() {
-        idleMenuBarIcon = drawPilotPlaneIcon(solidFilled: false)
-        activeSolidMenuBarIcon = drawPilotPlaneIcon(solidFilled: true)
+        idleMenuBarIcon = drawPilotPlaneIcon(fillState: .hollow)
+        halfFilledMenuBarIcon = drawPilotPlaneIcon(fillState: .half)
+        activeSolidMenuBarIcon = drawPilotPlaneIcon(fillState: .full)
     }
 
-    private func updateMenuBarIconState(active: Bool) {
-        let target = active ? activeSolidMenuBarIcon : idleMenuBarIcon
+    private func updateMenuBarIconState(_ fillState: MenuBarFillState) {
+        let target: NSImage?
+        switch fillState {
+        case .hollow: target = idleMenuBarIcon
+        case .half:   target = halfFilledMenuBarIcon
+        case .full:   target = activeSolidMenuBarIcon
+        }
         if statusItem?.button?.image !== target {
             statusItem?.button?.image = target
         }
@@ -366,11 +387,17 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let l = L10n.shared
 
         let protectionActive = vm.isProtectionActive
-        updateMenuBarIconState(active: protectionActive)
+        let fillState = vm.menuBarFillState
+        updateMenuBarIconState(fillState)
 
-        statusItem?.button?.toolTip = protectionActive
-            ? l.s("Skypro 运行保护中（左键展开 · 右键菜单）", "Skypro Active (Left-click panel · Right-click menu)")
-            : l.s("Skypro（左键打开面板 · 右键菜单）", "Skypro (Left-click panel · Right-click menu)")
+        switch fillState {
+        case .full:
+            statusItem?.button?.toolTip = l.s("Skypro 全部保护中（左键展开 · 右键菜单）", "Skypro Fully Active (Left-click panel · Right-click menu)")
+        case .half:
+            statusItem?.button?.toolTip = l.s("Skypro 部分保护中（左键展开 · 右键菜单）", "Skypro Partially Active (Left-click panel · Right-click menu)")
+        case .hollow:
+            statusItem?.button?.toolTip = l.s("Skypro（左键打开面板 · 右键菜单）", "Skypro (Left-click panel · Right-click menu)")
+        }
 
         if let newVer = vm.availableUpdateVersion {
             updateMenuItem?.title = l.s("发现新版本 v\(newVer) — 前往下载…", "Update Available v\(newVer) — Download…")
@@ -384,9 +411,9 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if !vm.allReady {
             toggleAllMenuItem?.title = l.s("保护开关（未就绪）", "Protection (Setup Required)")
         } else if protectionActive {
-            toggleAllMenuItem?.title = l.s("关闭保护", "Turn Off Protection")
+            toggleAllMenuItem?.title = l.s("全部暂停保护", "Pause All Protection")
         } else {
-            toggleAllMenuItem?.title = l.s("开启保护", "Turn On Protection")
+            toggleAllMenuItem?.title = l.s("全部开启保护", "Enable All Protection")
         }
         toggleAllMenuItem?.isEnabled = vm.allReady
         toggleAllMenuItem?.state     = protectionActive ? .on : .off

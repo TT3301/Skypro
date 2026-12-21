@@ -4,6 +4,7 @@
 #import "sd_control_socket.h"
 #import "sd_event_tap.h"
 #import "sd_hid_relay.h"
+#import "sd_macos_compat.h"
 #import "sd_mirror.h"
 #import "sd_skylight.h"
 #import "sd_state.h"
@@ -11,9 +12,12 @@
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+
+static pthread_mutex_t gForceLockProbeLock = PTHREAD_MUTEX_INITIALIZER;
 
 void sdCoreBootstrap(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -33,11 +37,12 @@ void sdCoreBootstrap(void) {
     sdVHIDProbeStatus();
     sdVHIDRefreshRegistryIDs();
     int vhidReady = sdVHIDIsReady();
-    BOOL allReady = (sr && ax && vhidReady);
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+    BOOL allReady = (!forceLocked && sr && ax && vhidReady);
     sdSyncPrerequisitesState(allReady);
 
-    sdLog("Skypro v0.0.3 (SwiftUI + ObjC/C Hybrid · Pure Kernel VHID) launched (pid=%d, screenRec=%d, AX=%d, vhidReady=%d)",
-          (int)getpid(), sr, ax, vhidReady);
+    sdLog("Skypro v0.0.4 launched (pid=%d, %s, screenRec=%d, AX=%d, vhidReady=%d)",
+          (int)getpid(), sdMacOSCompatSummary(), sr, ax, vhidReady);
 
     sdInitSkyLight();
     sdMirrorStartCaptureThread();
@@ -48,7 +53,7 @@ void sdCoreBootstrap(void) {
 }
 
 void sdCoreShutdown(void) {
-    sdLog("Skypro v0.0.3 terminating");
+    sdLog("Skypro v0.0.4 terminating");
     sdMirrorClearAllOnMain();
     sdVHIDSendReset();
     sdCleanupControlSocket();
@@ -66,7 +71,8 @@ void sdCorePollSnapshot(SkyProStatusSnapshot *outSnap) {
     int vOn = 0;
     sdVHIDGetStatusSnapshot(&v, &vOn);
     int vhidReady = (vOn && v.connected && !v.version_mismatch && v.kbd_ready && v.pointing_ready) ? 1 : 0;
-    BOOL allReady = (sr && ax && vhidReady);
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+    BOOL allReady = (!forceLocked && sr && ax && vhidReady);
 
     int prevReady = atomic_load(&gPrerequisitesReady);
     sdSyncPrerequisitesState(allReady);
@@ -85,11 +91,12 @@ void sdCorePollSnapshot(SkyProStatusSnapshot *outSnap) {
     outSnap->vhidVersionMismatch    = v.version_mismatch;
     outSnap->vhidKbdReady           = v.kbd_ready;
     outSnap->vhidPointingReady      = v.pointing_ready;
-    outSnap->vhidReady              = vhidReady;
+    outSnap->vhidReady              = forceLocked ? 0 : vhidReady;
     outSnap->allPrerequisitesReady  = allReady ? 1 : 0;
 
     outSnap->mirrorEnabled          = atomic_load(&gMirrorEnabled);
     outSnap->vhidInputEnabled       = (atomic_load(&gInputMode) == SDInputModeKarabinerVHID) ? 1 : 0;
+    outSnap->humanizeMouseEnabled   = atomic_load(&gHumanizeMouse);
     outSnap->tapReady               = atomic_load(&gTapReady);
     outSnap->mirrorWindows          = atomic_load(&gMirrorWindows);
     outSnap->protectedWindows       = sdMirrorTrackedProtectedCount();
@@ -105,7 +112,7 @@ void sdCoreSetFrontmostPid(pid_t pid) {
 }
 
 void sdCoreSetMirrorEnabled(bool enabled) {
-    if (!atomic_load(&gPrerequisitesReady)) return;
+    if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) return;
     int on = enabled ? 1 : 0;
     atomic_store(&gMirrorEnabled, on);
     sdSavePrefs();
@@ -118,18 +125,45 @@ void sdCoreSetMirrorEnabled(bool enabled) {
 }
 
 void sdCoreSetVHIDInputEnabled(bool enabled) {
-    if (!atomic_load(&gPrerequisitesReady)) return;
+    if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) return;
     sdSetInputMode(enabled ? SDInputModeKarabinerVHID : SDInputModeOff);
 }
 
+void sdCoreSetHumanizeMouseEnabled(bool enabled) {
+    if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) return;
+    int on = enabled ? 1 : 0;
+    if (on) {
+        sdRelaySeedRealCursorFromOS();
+    }
+    int prev = atomic_exchange(&gHumanizeMouse, on);
+    if (prev != on && !on && atomic_load(&gInputMode) == SDInputModeOff) {
+        sdRelayEnqueueResetAll();
+    }
+    sdSyncTapEnableForMode(atomic_load(&gInputMode));
+    sdSavePrefs();
+    sdLog("ui: humanizeMouse=%d", on);
+}
+
 void sdCoreForceLockAndClearMirrors(void) {
+    sdForceLockEngage();
     sdSyncPrerequisitesState(NO);
     sdMirrorClearAllOnMain();
 }
 
+void sdCoreReleaseForceLock(void) {
+    sdForceLockRelease();
+}
+
 void sdCoreProbeVHIDNow(void) {
+    pthread_mutex_lock(&gForceLockProbeLock);
     sdVHIDProbeStatus();
     sdVHIDRefreshRegistryIDs();
+    int vhidReady = sdVHIDIsReady();
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 1);
+    pthread_mutex_unlock(&gForceLockProbeLock);
+    if (forceLocked) {
+        sdSyncPrerequisitesState(NO);
+    }
 }
 
 void sdCoreRequestScreenRecordingPermission(void) {

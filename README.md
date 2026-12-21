@@ -34,12 +34,14 @@
 - **三道强制准入门槛**：启动自动校验**屏幕录制 + 辅助功能 + 内核虚拟 HID**，未全部就绪前锁定保护功能。
 - **全路径 UUID 隔离**：除 `/Applications/Skypro.app` 外零固定路径：
   - 控制 Socket：`$TMPDIR/<uuid>.sock`（`0600`，首次启动随机生成并固定）
-  - Bridge Socket：`/tmp/.<uuidv4>.sock`（`0600`，安装期随机生成并固定）
+  - Bridge Socket：`/Library/Application Support/<uuid>/b.sock`（`0600`，安装期随机 UUID 目录隔离 + 双向 `getpeereid` 鉴权）
   - 应用日志：`~/Library/Logs/<uuid>/<uuid>.log`（`0700` / `0600`）
   - 系统支持目录、LaunchDaemon 与守护进程日志：安装期全 UUID 随机化
 - **Swift (SwiftUI) + OC/C 混编架构**：原生 SwiftUI 状态栏极简面板 + 紧贴系统设置边框的「拖拽即授权」引导小窗，底层保持零开销 `-O3` C/OC 实时引擎。
-- **离线内置公证驱动 & 一键卸载**：`Skypro.app/Contents/Resources/` 直接内置 Apple 公证 `Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg`，全程免联网一键安装与零残留卸载。
-- **内置一键测试面板**：在 Skypro 面板底栏点击「**测试**」直接打开内置独立测试窗口（免额外下载、免额外授权），默认开启防截屏（`sharingType = none`），实时捕获点击来源软件名 / PID 与 `f41 / f87 / f42 / f45`，支持实测截屏与模拟点击前后对比。
+- **独立双开关 & 三态图标 & 实验性拟人轨迹**：权限就绪后可独立开关 **防截屏窗口镜像** 与 **内核虚拟 HID**，状态栏小飞机同步呈现三态（0 空心 / 1 半黑 / 2 全黑），右键保留单一「**全部开启 / 全部暂停**」总控；`⋯ → 实验性功能` 内提供独立可开关的 **[实验性] 拟人鼠标轨迹**（贝塞尔弧线 · 微抖动 · 自然过冲，默认关闭）；全程遵循「**宁可不开，绝不错杀**」原则（不拦截系统音量/亮度键、不卡第三方输入法修饰键）。
+- **内置状态联动测试面板**：点底栏「**测试**」直接打开内置独立测试窗口（免额外下载、免额外授权），运行中按钮自动切换为「**关闭测试**」且与主程序生命周期强绑定；默认开启防截屏，实时捕获点击来源软件名 / PID 与 `f41 / f87 / f42 / f45`。
+- **供应链与本地通信加固**：本地 Control / Bridge Socket 均采用 `0600` + `getpeereid` 同用户 UID 鉴权；离线内置驱动 `.pkg` 强制校验固定 **SHA-256 + Apple 公证 Team ID**；卸载按安装清单保留用户原有的独立版 Karabiner 不误删。
+- **集中式 macOS 版本兼容管理**：针对 macOS 13–14 与 15+（含 15.8 / 26+）的抓帧选项（`0x4` / `0x5`）及系统快捷键差异统一收口管理，详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 - **三重防卡键保护**：物理点击或按 `Esc` 立即复位；按键/鼠标空闲自动释放（1.5s / 3.0s）；退出同步硬件复位。
 
 ---
@@ -58,7 +60,7 @@
 
 ## 快速使用
 
-1. 前往 [Releases](https://github.com/tu95/Skypro/releases) 下载 **`Skypro-v0.0.3-macOS-arm64.zip`**，解压后拖入 `/Applications`。
+1. 前往 [Releases](https://github.com/tu95/Skypro/releases) 下载 **`Skypro-v0.0.4-macOS-arm64.zip`**，解压后拖入 `/Applications`。
 2. 打开 `Skypro.app`，按提示授予**屏幕录制**与**辅助功能**权限，并点击「**一键安装**」内核虚拟 HID 驱动。
 3. 在「**系统设置 → 通用 → 登录项与扩展 → 驱动程序扩展**」中启用驱动扩展即自动解锁；点击面板底栏「**测试**」即可亲自对比防截屏与虚拟 HID 效果。
 
@@ -96,6 +98,18 @@ make e2e          # 32 项实机端到端测试（先在 Skypro 面板点「测�
 
 ---
 
+## 开发者与贡献者
+
+感谢以下开发者对 Skypro 的代码贡献：
+
+- [@tu95](https://github.com/tu95) — 项目发起与维护
+- [@sangcodex](https://github.com/sangcodex) — 驱动打包校验与原子缓存、CI 检查、安装/卸载脚本与管道稳定性修复（PR #1, #2, #6, #7）
+- [@Astro0701](https://github.com/Astro0701) — macOS 15+ 防截屏抓帧修复、IPC/Socket 权限加固与核心状态机稳定性（PR #4）
+- [@hnzqcxy](https://github.com/hnzqcxy)（Zoss）— 恢复 macOS 音量键与亮度键系统响应（PR #8）
+- [@yishu-ziyu](https://github.com/yishu-ziyu)（yishu）— 跳过标准输入法进程合成事件，避免虚拟键盘卡修饰键（PR #9）
+
+---
+
 ## 致谢与出处
 
 Skypro 的内核虚拟 HID 能力内置并基于 **[Karabiner-DriverKit-VirtualHIDDevice](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice)**（`v9.0.0`）实现。该 Apple 公证的开源 DriverKit 虚拟 HID 驱动由 **Fumihiko Takayama（[pqrs-org](https://github.com/pqrs-org)）** 开发并以 Public Domain 开源发布——谨向 Karabiner-Elements 团队致敬，让现代 macOS 无需关闭 SIP 也能原生构建内核级虚拟键鼠！
@@ -104,5 +118,5 @@ Skypro 的内核虚拟 HID 能力内置并基于 **[Karabiner-DriverKit-VirtualH
 
 ## 文档与协议
 
-- [内核虚拟 HID 详解](docs/KERNEL_VHID.md) · [随机控制 Socket 接口](docs/CONTROL_API.md)
+- [macOS 版本兼容矩阵](docs/COMPATIBILITY.md) · [贡献指南与红线](CONTRIBUTING.md) · [内核虚拟 HID 详解](docs/KERNEL_VHID.md) · [随机控制 Socket 接口](docs/CONTROL_API.md)
 - 100% 本地运行，零数据上传。基于 [MIT](LICENSE) 协议开源。

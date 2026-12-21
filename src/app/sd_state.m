@@ -5,11 +5,13 @@
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <mach/thread_policy.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -22,12 +24,14 @@ static char            gLogPathBuf[512];
 _Atomic int   gPrerequisitesReady = 0;
 _Atomic int   gMirrorEnabled      = 1;
 _Atomic int   gInputMode          = SDInputModeKarabinerVHID;
+_Atomic int   gHumanizeMouse      = 0; // Experimental: off by default ("宁可不开，绝不错杀")
 _Atomic pid_t gFrontmostPid       = 0;
 _Atomic int   gSLSOk              = 0;
 _Atomic int   gTapReady           = 0;
 _Atomic int   gTapLevel           = 0;
 _Atomic int   gAXTrusted          = 0;
 _Atomic int   gMirrorWindows      = 0;
+_Atomic int   gForceLockState     = SD_FORCE_LOCK_NONE;
 
 _Atomic unsigned long long gCapturedFrames       = 0;
 _Atomic unsigned long long gCaptureFails         = 0;
@@ -132,7 +136,18 @@ void sdLog(const char *fmt, ...) {
 
     const char *path = sdLogFilePath();
     pthread_mutex_lock(&gLogLock);
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0 && errno == ENOENT) {
+        // Re-create parent log directory if removed externally while app is running
+        char dirBuf[512];
+        snprintf(dirBuf, sizeof(dirBuf), "%s", path);
+        char *slash = strrchr(dirBuf, '/');
+        if (slash && slash > dirBuf) {
+            *slash = '\0';
+            (void)mkdir(dirBuf, 0700);
+        }
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    }
     if (fd >= 0) {
         (void)write(fd, buf, pos);
         close(fd);
@@ -150,10 +165,12 @@ void sdElevateRealtimeThread(double periodMs, double compMs, double constraintMs
     pol.computation = (uint32_t)(compMs * ticksPerMs);
     pol.constraint  = (uint32_t)(constraintMs * ticksPerMs);
     pol.preemptible = TRUE;
-    (void)thread_policy_set(mach_thread_self(),
+    thread_t selfThread = mach_thread_self();
+    (void)thread_policy_set(selfThread,
                             THREAD_TIME_CONSTRAINT_POLICY,
                             (thread_policy_t)&pol,
                             THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    (void)mach_port_deallocate(mach_task_self(), selfThread);
 }
 
 void sdLoadPrefs(void) {
@@ -166,6 +183,9 @@ void sdLoadPrefs(void) {
         int m = (int)[ud integerForKey:@"SDInputMode"];
         atomic_store(&gInputMode, (m == SDInputModeOff) ? SDInputModeOff : SDInputModeKarabinerVHID);
     }
+    if ([ud objectForKey:@"SDHumanizeMouse"] != nil) {
+        atomic_store(&gHumanizeMouse, [ud boolForKey:@"SDHumanizeMouse"] ? 1 : 0);
+    }
     pthread_mutex_unlock(&gPrefsLock);
 }
 
@@ -174,6 +194,69 @@ void sdSavePrefs(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setBool:(atomic_load(&gMirrorEnabled) != 0) forKey:@"SDMirrorEnabled"];
     [ud setInteger:atomic_load(&gInputMode) forKey:@"SDInputMode"];
+    [ud setBool:(atomic_load(&gHumanizeMouse) != 0) forKey:@"SDHumanizeMouse"];
     [ud synchronize];
     pthread_mutex_unlock(&gPrefsLock);
+}
+
+void sdForceLockEngage(void) {
+    int prev = atomic_exchange_explicit(&gForceLockState,
+                                        SD_FORCE_LOCK_ARMED,
+                                        memory_order_acq_rel);
+    if (prev != SD_FORCE_LOCK_ARMED) {
+        sdLog("force-lock engaged (%d -> %d): prerequisite gate locked until driver reinstall",
+              prev, SD_FORCE_LOCK_ARMED);
+    }
+}
+
+void sdForceLockRelease(void) {
+    int prev = atomic_exchange_explicit(&gForceLockState,
+                                        SD_FORCE_LOCK_NONE,
+                                        memory_order_acq_rel);
+    sdLog("force-lock: explicit release (%d -> %d) after uninstall canceled/failed",
+          prev, SD_FORCE_LOCK_NONE);
+}
+
+int sdForceLockObserveVHIDReadyEx(int vhidReady, int fresh) {
+    int ready = vhidReady ? 1 : 0;
+    int isFresh = fresh ? 1 : 0;
+
+    for (;;) {
+        int st = atomic_load_explicit(&gForceLockState, memory_order_acquire);
+        if (st == SD_FORCE_LOCK_NONE) return 0;
+
+        int desired = st;
+        if (st == SD_FORCE_LOCK_ARMED) {
+            if (!ready) {
+                desired = SD_FORCE_LOCK_OFFLINE;
+            }
+        } else if (st == SD_FORCE_LOCK_OFFLINE) {
+            if (isFresh && ready) {
+                desired = SD_FORCE_LOCK_NONE;
+            }
+        }
+
+        if (desired == st) return 1;
+
+        int expected = st;
+        if (atomic_compare_exchange_weak_explicit(&gForceLockState, &expected, desired,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            if (desired == SD_FORCE_LOCK_OFFLINE) {
+                sdLog("force-lock: VHID unavailable observed, waiting for reinstall (%d -> %d)",
+                      st, desired);
+            } else {
+                sdLog("force-lock: fresh VHID ready probe after offline observed, unlocking (%d -> %d)",
+                      st, desired);
+            }
+            return desired == SD_FORCE_LOCK_NONE ? 0 : 1;
+        }
+    }
+}
+
+int sdForceLockObserveVHIDReady(int vhidReady) {
+    return sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+}
+
+int sdForceLockIsActive(void) {
+    return atomic_load_explicit(&gForceLockState, memory_order_acquire) != SD_FORCE_LOCK_NONE ? 1 : 0;
 }

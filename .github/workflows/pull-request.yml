@@ -1,0 +1,20 @@
+name: Pull request checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and run unit tests without downloading the driver
+        env:
+          SKIP_BUNDLE_PKG: '1'
+          CODESIGN_ID: '-'
+        run: make test

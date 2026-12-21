@@ -11,14 +11,31 @@ Skypro v3.4 End-to-End Automated Test Suite (Pure Kernel Virtual HID)
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
+DEFAULT_TARGET_LOG = os.path.expanduser("~/Library/Logs/SkyproTester/tester_events.log")
+
+
+def _legacy_testdemo_log_path():
+    tmp = tempfile.gettempdir()
+    try:
+        st = os.stat(tmp)
+        if st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0:
+            return os.path.join(tmp, "skydriver_testdemo_events.log")
+    except OSError:
+        pass
+    return os.path.expanduser("~/Library/Logs/SkyproTester/skydriver_testdemo_events.log")
+
+
+LEGACY_TESTDEMO_LOG = _legacy_testdemo_log_path()
 TARGET_LOG_ENV = os.environ.get("SKYPRO_E2E_TARGET_LOG") or os.environ.get("SKYDRIVER_E2E_TARGET_LOG")
 TARGET_APP_ENV = os.environ.get("SKYPRO_E2E_TARGET_APP") or os.environ.get("SKYDRIVER_E2E_TARGET_APP")
-TARGET_LOG = TARGET_LOG_ENV or "/tmp/skypro_tester_events.log"
+TARGET_LOG = TARGET_LOG_ENV or DEFAULT_TARGET_LOG
 TARGET_APP = TARGET_APP_ENV or "SkyproTester"
 SKYPRO_APP = os.environ.get(
     "SKYPRO_APP",
@@ -73,7 +90,7 @@ def find_target_pid():
         if out:
             TARGET_APP = name
             if not TARGET_LOG_ENV:
-                TARGET_LOG = "/tmp/skypro_tester_events.log" if name == "SkyproTester" else "/tmp/skydriver_testdemo_events.log"
+                TARGET_LOG = DEFAULT_TARGET_LOG if name == "SkyproTester" else LEGACY_TESTDEMO_LOG
             return int(out[0])
     raise RuntimeError(f"Neither SkyproTester nor SkyDriverTestDemo is running")
 
@@ -157,27 +174,27 @@ def run_vhid_pass(sock_path, target_pid):
         raise RuntimeError(f"Failed to enable vhid mode: {res}")
     time.sleep(0.25)
 
-    out_file = "/tmp/sp_e2e_vhid.txt"
+    out_dir = tempfile.mkdtemp(prefix="skypro_e2e_vhid_")
+    out_file = os.path.join(out_dir, "sp_e2e_vhid.txt")
     try:
-        os.remove(out_file)
-    except FileNotFoundError:
-        pass
-    t0 = time.time()
-    proc = subprocess.run(
-        ["open", "-n", "-W", SKYPRO_APP, "--args", "--e2e-test", str(target_pid), out_file],
-        capture_output=True, text=True, timeout=45
-    )
-    elapsed = time.time() - t0
-    runner_out = ""
-    if os.path.exists(out_file):
-        with open(out_file, "r", encoding="utf-8", errors="replace") as f:
-            runner_out = f.read().strip()
-            print(runner_out)
-        os.remove(out_file)
-    if proc.stderr.strip():
-        print("STDERR:", proc.stderr.strip())
-    if proc.returncode != 0:
-        raise RuntimeError(f"e2e runner failed rc={proc.returncode}")
+        t0 = time.time()
+        proc = subprocess.run(
+            ["open", "-n", "-W", "--env", f"SKYPRO_E2E_TARGET_LOG={TARGET_LOG}",
+             SKYPRO_APP, "--args", "--e2e-test", str(target_pid), out_file],
+            capture_output=True, text=True, timeout=45
+        )
+        elapsed = time.time() - t0
+        runner_out = ""
+        if os.path.exists(out_file):
+            with open(out_file, "r", encoding="utf-8", errors="replace") as f:
+                runner_out = f.read().strip()
+                print(runner_out)
+        if proc.stderr.strip():
+            print("STDERR:", proc.stderr.strip())
+        if proc.returncode != 0:
+            raise RuntimeError(f"e2e runner failed rc={proc.returncode}")
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
     time.sleep(0.35)
     st_after = rpc(sock_path, {"cmd": "status"})

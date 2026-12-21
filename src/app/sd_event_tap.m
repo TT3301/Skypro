@@ -7,11 +7,14 @@
 #import "sd_event_tap.h"
 #import "sd_hid_keymap.h"
 #import "sd_hid_relay.h"
+#import "sd_input_filter.h"
+#import "sd_macos_compat.h"
 #import "sd_mirror.h"
 #import "sd_state.h"
 #import "sd_vhid_client.h"
 
 #import <ApplicationServices/ApplicationServices.h>
+#include <libproc.h>
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -20,12 +23,71 @@ static pthread_mutex_t gTapStateLock    = PTHREAD_MUTEX_INITIALIZER;
 static CFMachPortRef   gTapHID          = NULL;
 static CFMachPortRef   gTapSession      = NULL;
 static CFMachPortRef   gTapAnnotated    = NULL;
+static CFRunLoopRef    gTapRunLoop      = NULL;
 static _Atomic int     gHasAnnotatedTap = 0;
+static _Atomic int     gTapInvalidated  = 0;
 
 static int gLastUnicodeKeyCode = -1; // EventTap thread only
 
+// Cache sender PID -> input-method classification, keyed by (pid, start time) to guard against PID reuse.
+// Only consulted on non-fast-path synthetic events (f41 > 0); physical hardware hot path never calls this.
+#define SD_IME_CACHE_CAP 16
+typedef struct {
+    pid_t    pid;
+    uint64_t startSec;
+    uint64_t startUsec;
+    int      isIME;
+} SDImeCacheEntry;
+
+static pthread_mutex_t gImeCacheLock = PTHREAD_MUTEX_INITIALIZER;
+static SDImeCacheEntry gImeCache[SD_IME_CACHE_CAP];
+static int             gImeCacheNext = 0;
+
+static int isInputMethodPid(pid_t pid) {
+    if (pid <= 0) return 0;
+
+    struct proc_bsdinfo bi;
+    int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi));
+    if (n != (int)sizeof(bi)) return 0;
+    uint64_t startSec  = (uint64_t)bi.pbi_start_tvsec;
+    uint64_t startUsec = (uint64_t)bi.pbi_start_tvusec;
+
+    pthread_mutex_lock(&gImeCacheLock);
+    for (int i = 0; i < SD_IME_CACHE_CAP; i++) {
+        if (gImeCache[i].pid == pid &&
+            gImeCache[i].startSec == startSec &&
+            gImeCache[i].startUsec == startUsec) {
+            int hit = gImeCache[i].isIME;
+            pthread_mutex_unlock(&gImeCacheLock);
+            return hit;
+        }
+    }
+    pthread_mutex_unlock(&gImeCacheLock);
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    path[0] = '\0';
+    int pathLen = proc_pidpath(pid, path, sizeof(path));
+    if (pathLen <= 0) return 0;
+    int isIME = sdIsInputMethodPath(path);
+
+    pthread_mutex_lock(&gImeCacheLock);
+    gImeCache[gImeCacheNext].pid       = pid;
+    gImeCache[gImeCacheNext].startSec  = startSec;
+    gImeCache[gImeCacheNext].startUsec = startUsec;
+    gImeCache[gImeCacheNext].isIME     = isIME;
+    gImeCacheNext = (gImeCacheNext + 1) % SD_IME_CACHE_CAP;
+    pthread_mutex_unlock(&gImeCacheLock);
+    return isIME;
+}
+
+static inline BOOL sdTapShouldBeActive(int mode) {
+    return (atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) != 0 &&
+            (mode == SDInputModeKarabinerVHID ||
+             atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0));
+}
+
 static void syncTapEnableLocked(int mode) {
-    BOOL shouldEnable = (atomic_load(&gPrerequisitesReady) != 0 && mode == SDInputModeKarabinerVHID);
+    BOOL shouldEnable = sdTapShouldBeActive(mode);
     if (shouldEnable) {
         if (gTapHID)       CGEventTapEnable(gTapHID, true);
         if (gTapSession)   CGEventTapEnable(gTapSession, true);
@@ -64,18 +126,78 @@ BOOL sdEventTapSetMoveTunnelEnabled(BOOL enabled) {
     return atomic_load(&gTapReady) ? YES : NO;
 }
 
+static void invalidateTapsLocked(void) {
+    atomic_store_explicit(&gTapInvalidated, 1, memory_order_release);
+    atomic_store(&gTapReady, 0);
+    atomic_store(&gTapLevel, 0);
+    atomic_store(&gHasAnnotatedTap, 0);
+    gTapHID = NULL;
+    gTapSession = NULL;
+    gTapAnnotated = NULL;
+    sdRelayEnqueueResetAll();
+    if (gTapRunLoop) {
+        CFRunLoopStop(gTapRunLoop);
+    }
+}
+
+static void releaseTapPort(CFMachPortRef t) {
+    if (!t) return;
+    CGEventTapEnable(t, false);
+    CFMachPortInvalidate(t);
+    CFRelease(t);
+}
+
+static void handleTapDisabled(int tapId, const char *reason) {
+    pthread_mutex_lock(&gTapStateLock);
+    int mode = atomic_load_explicit(&gInputMode, memory_order_relaxed);
+    BOOL shouldEnable = sdTapShouldBeActive(mode);
+    if (!(gTapHID && gTapSession && gTapAnnotated)) {
+        pthread_mutex_unlock(&gTapStateLock);
+        return;
+    }
+    if (!shouldEnable) {
+        pthread_mutex_unlock(&gTapStateLock);
+        return;
+    }
+    CGEventTapEnable(gTapHID, true);
+    CGEventTapEnable(gTapSession, true);
+    CGEventTapEnable(gTapAnnotated, true);
+    BOOL ok = CGEventTapIsEnabled(gTapHID) &&
+              CGEventTapIsEnabled(gTapSession) &&
+              CGEventTapIsEnabled(gTapAnnotated);
+    if (!ok) {
+        sdLog("eventtap %s re-enable failed (tapId=%d hid=%d ses=%d ann=%d) -> invalidate & rebuild",
+              reason, tapId,
+              CGEventTapIsEnabled(gTapHID) ? 1 : 0,
+              CGEventTapIsEnabled(gTapSession) ? 1 : 0,
+              CGEventTapIsEnabled(gTapAnnotated) ? 1 : 0);
+        invalidateTapsLocked();
+    }
+    pthread_mutex_unlock(&gTapStateLock);
+}
+
 void sdEventTapHealthCheck(void) {
     int mode = atomic_load(&gInputMode);
-    if (!atomic_load(&gTapReady) || !atomic_load(&gPrerequisitesReady) || mode != SDInputModeKarabinerVHID) {
+    if (!atomic_load(&gTapReady) || !sdTapShouldBeActive(mode)) {
         return;
     }
 
     pthread_mutex_lock(&gTapStateLock);
-    if ((gTapAnnotated && !CGEventTapIsEnabled(gTapAnnotated)) ||
-        (gTapHID && !CGEventTapIsEnabled(gTapHID)) ||
-        (gTapSession && !CGEventTapIsEnabled(gTapSession))) {
+    mode = atomic_load(&gInputMode);
+    BOOL shouldEnable = sdTapShouldBeActive(mode);
+    if (shouldEnable &&
+        ((gTapAnnotated && !CGEventTapIsEnabled(gTapAnnotated)) ||
+         (gTapHID && !CGEventTapIsEnabled(gTapHID)) ||
+         (gTapSession && !CGEventTapIsEnabled(gTapSession)))) {
         sdLog("health-guard: VHID event tap found disabled, re-enabling");
         syncTapEnableLocked(mode);
+        if (!(gTapHID && gTapSession && gTapAnnotated &&
+              CGEventTapIsEnabled(gTapHID) &&
+              CGEventTapIsEnabled(gTapSession) &&
+              CGEventTapIsEnabled(gTapAnnotated))) {
+            sdLog("health-guard: re-enable failed -> invalidate & rebuild");
+            invalidateTapsLocked();
+        }
     }
     pthread_mutex_unlock(&gTapStateLock);
 }
@@ -178,7 +300,7 @@ static void sdSetCarryF42(int64_t f42) {
     atomic_store_explicit(&gCarryF42ExpireUsec, sdNowUsec() + 450000ULL, memory_order_release);
 }
 
-static int buildRelayItemFromCGEvent(CGEventType type, CGEventRef ev, SDRelayItem *out) {
+static int buildRelayItemFromCGEvent(CGEventType type, CGEventRef ev, SDRelayItem *out, BOOL isFinalTap) {
     memset(out, 0, sizeof(*out));
 
     switch (type) {
@@ -239,11 +361,11 @@ static int buildRelayItemFromCGEvent(CGEventType type, CGEventRef ev, SDRelayIte
             uint16_t kc = (uint16_t)CGEventGetIntegerValueField(ev, kCGKeyboardEventKeycode);
             if (isPureUnicodeInjectionKey(ev, type, kc)) {
                 if (type == kCGEventKeyDown) gLastUnicodeKeyCode = (int)kc;
-                else if ((int)kc == gLastUnicodeKeyCode) gLastUnicodeKeyCode = -1;
+                else if (isFinalTap && (int)kc == gLastUnicodeKeyCode) gLastUnicodeKeyCode = -1;
                 return -1;
             }
             if (type == kCGEventKeyUp && (int)kc == gLastUnicodeKeyCode) {
-                gLastUnicodeKeyCode = -1;
+                if (isFinalTap) gLastUnicodeKeyCode = -1;
                 return -1;
             }
             if (type == kCGEventKeyDown && (int)kc == gLastUnicodeKeyCode) {
@@ -311,6 +433,25 @@ static void sdLearnHardwareDevID(CGEventType type, int64_t f87) {
     }
 }
 
+static inline BOOL shouldDeferNormalization(intptr_t tapId, CGEventType type, int hasAnn) {
+    if (type == kCGEventSystemDefined && sdMacOSExcludeSystemDefinedFromAnnotatedTap()) {
+        // AnnotatedSession excludes SystemDefined so macOS volume/brightness keys are never blocked;
+        // defer from HID (1) -> Session (2) and normalize at Session (2).
+        return (tapId == 1);
+    }
+    return (tapId != 3 && hasAnn);
+}
+
+static inline void resetHeldVHIDIfOffline(CGEventType type) {
+    int mouseReleaseHeld =
+        (type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp) &&
+        atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed) != 0;
+    int kbdHeld = atomic_load_explicit(&gActiveVHIDKbdHeld, memory_order_relaxed) != 0;
+    if (mouseReleaseHeld || kbdHeld) {
+        sdRelayEnqueueResetAll();
+    }
+}
+
 static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon, int *outCleanFastPath) {
     (void)proxy;
     *outCleanFastPath = 0;
@@ -320,15 +461,67 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
     if (__builtin_expect(type == kCGEventTapDisabledByTimeout, 0)) {
         sdLog("eventtap timeout disabled: tapId=%ld mode=%s -> re-enabling",
               (long)tapId, sdInputModeKey(mode));
-        sdSyncTapEnableForMode(mode);
+        handleTapDisabled((int)tapId, "timeout");
         return event;
     }
     if (__builtin_expect(type == kCGEventTapDisabledByUserInput, 0)) {
+        handleTapDisabled((int)tapId, "user-input");
         return event;
     }
 
+    int humanizeOnly = (mode != SDInputModeKarabinerVHID &&
+                        atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0);
     if (__builtin_expect(!atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) ||
-                         mode != SDInputModeKarabinerVHID, 0)) {
+                         !atomic_load_explicit(&gTapReady, memory_order_relaxed) ||
+                         (mode != SDInputModeKarabinerVHID && !humanizeOnly), 0)) {
+        return event;
+    }
+
+    // Standalone experimental Humanized Cursor mode (when Kernel Virtual HID switch is OFF):
+    // touch ONLY synthetic pointer events (f41 != 0); leave keyboard, scroll & physical input untouched.
+    if (__builtin_expect(humanizeOnly, 0)) {
+        if (!isMouseButtonOrMoveType(type)) {
+            *outCleanFastPath = 1;
+            return event;
+        }
+        int64_t f41h = CGEventGetIntegerValueField(event, 41);
+        if (f41h == 0) {
+            if (tapId == 1) {
+                int64_t f87h = CGEventGetIntegerValueField(event, 87);
+                if (f87h != 0) {
+                    sdRelayRecordRealCursor(CGEventGetLocation(event));
+                    uint32_t actBtns = atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed);
+                    if (__builtin_expect(actBtns != 0, 0)) {
+                        int64_t vhidMouse = atomic_load_explicit(&gVHIDMouseDevID, memory_order_relaxed);
+                        // Require known vhidMouse != 0 so an unlearned/stale ID never self-aborts VHID clicks.
+                        if (vhidMouse != 0 && f87h != vhidMouse &&
+                            (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp ||
+                             type == kCGEventRightMouseDown || type == kCGEventRightMouseUp ||
+                             type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
+                            sdRelayEnqueueResetAll();
+                        }
+                    }
+                }
+            }
+            *outCleanFastPath = 1;
+            return event;
+        }
+        if (!atomic_load_explicit(&gVHIDMouseReady, memory_order_relaxed)) {
+            resetHeldVHIDIfOffline(type);
+            *outCleanFastPath = 1;
+            return event;
+        }
+        if (__builtin_expect(f41h > 0 && isInputMethodPid((pid_t)f41h), 0)) {
+            *outCleanFastPath = 1;
+            return event;
+        }
+        sdRelayNotifySyntheticMouseWarp();
+        SDRelayItem hItem;
+        if (buildRelayItemFromCGEvent(type, event, &hItem, YES) == 1) {
+            sdRelayEnqueue(&hItem);
+            return NULL;
+        }
+        *outCleanFastPath = 1;
         return event;
     }
 
@@ -345,6 +538,10 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             if (__builtin_expect(type == kCGEventMouseMoved, 1)) {
                 if (__builtin_expect(!atomic_load_explicit(&gLearnedMouseOk, memory_order_relaxed), 0)) {
                     sdLearnHardwareDevID(type, f87);
+                }
+                if (__builtin_expect(tapId == 1 &&
+                                     atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0, 0)) {
+                    sdRelayRecordRealCursor(CGEventGetLocation(event));
                 }
                 int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
                 if (__builtin_expect(carry != 0, 0)) {
@@ -377,6 +574,11 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             if (__builtin_expect(!atomic_load_explicit(&gLearnedBothOk, memory_order_relaxed), 0)) {
                 sdLearnHardwareDevID(type, f87);
             }
+            if (__builtin_expect(tapId == 1 &&
+                                 atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0 &&
+                                 isMouseButtonOrMoveType(type), 0)) {
+                sdRelayRecordRealCursor(CGEventGetLocation(event));
+            }
             uint32_t actBtns = atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed);
             int      actKbd  = atomic_load_explicit(&gActiveVHIDKbdHeld, memory_order_relaxed);
             int64_t  carry   = atomic_load_explicit(&gCarryF42, memory_order_acquire);
@@ -394,14 +596,15 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                     sdSetF42(event, carry);
                 }
 
-                // Human physical input takeover immediately resets virtual HID state
-                if (!isVHIDOrigin && (actBtns != 0 || actKbd != 0)) {
-                    if (!isKbdEv && actBtns != 0 &&
+                // Human physical input takeover immediately resets virtual HID state (tapId==1 only,
+                // and require known VHID device IDs so an unlearned/stale ID never self-aborts VHID).
+                if (tapId == 1 && !isVHIDOrigin && (actBtns != 0 || actKbd != 0)) {
+                    if (!isKbdEv && vhidMouse != 0 && actBtns != 0 &&
                         (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp ||
                          type == kCGEventRightMouseDown || type == kCGEventRightMouseUp ||
                          type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
                         sdRelayEnqueueResetAll();
-                    } else if (type == kCGEventKeyDown) {
+                    } else if (type == kCGEventKeyDown && vhidKbd != 0) {
                         uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
                         if (kc == 53) {
                             sdRelayEnqueueResetAll();
@@ -436,10 +639,16 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             int ready = isKbdT
                 ? atomic_load_explicit(&gVHIDKbdReady, memory_order_relaxed)
                 : atomic_load_explicit(&gVHIDMouseReady, memory_order_relaxed);
-            if (!ready) return event;
+            if (!ready) {
+                // Global rule: never drop/block input when backend is offline ("宁可不开，绝不错杀")
+                resetHeldVHIDIfOffline(type);
+                return event;
+            }
             if (!skipRelayForBgPid) {
+                if (isMouseButtonOrMoveType(type)) sdRelayNotifySyntheticMouseWarp();
                 SDRelayItem item;
-                int brc = buildRelayItemFromCGEvent(type, event, &item);
+                BOOL isFinal = !shouldDeferNormalization(tapId, type, hasAnn);
+                int brc = buildRelayItemFromCGEvent(type, event, &item, isFinal);
                 if (brc == 1) {
                     if (f42 != 0) sdSetCarryF42(f42);
                     sdRelayEnqueue(&item);
@@ -448,7 +657,7 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             }
         }
 
-        if (tapId != 3 && hasAnn) return event;
+        if (shouldDeferNormalization(tapId, type, hasAnn)) return event;
         if (__builtin_expect(atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed) != 0 &&
             (type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp), 0)) {
             sdRelayEnqueueResetAll();
@@ -458,25 +667,29 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         return event;
     }
 
-    // f41 != 0: software synthetic event -> route strictly through Kernel Virtual HID
+    // f41 != 0: software synthetic event -> route via Kernel Virtual HID,
+    // except macOS Input Method processes which must pass through untouched
+    // so IME modifier/replacement events never stick in the virtual keyboard.
+    if (__builtin_expect(f41 > 0 && isInputMethodPid((pid_t)f41), 0)) {
+        *outCleanFastPath = 1;
+        return event;
+    }
+
+    // Non-HID-expressible SystemDefined (type 14) stays on its passthrough normalization path
+    if (type == kCGEventSystemDefined) {
+        if (shouldDeferNormalization(tapId, type, hasAnn)) return event;
+        sdNormalizePassthroughEvent(event, type);
+        atomic_fetch_add_explicit(&gPassthroughNormCount, 1, memory_order_relaxed);
+        return event;
+    }
+
     int isKbd = isKeyboardEventType(type);
     int backendReady = isKbd
         ? atomic_load_explicit(&gVHIDKbdReady, memory_order_relaxed)
         : atomic_load_explicit(&gVHIDMouseReady, memory_order_relaxed);
     if (!backendReady) {
-        if (atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed) != 0 &&
-            (type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp)) {
-            sdRelayEnqueueResetAll();
-        }
-        // Strict Mode 2 enforcement: never fall back to Mode 1 when kernel VHID is offline
-        return event;
-    }
-
-    // Non-HID-expressible SystemDefined (type 14)
-    if (type == kCGEventSystemDefined) {
-        if (tapId != 3 && hasAnn) return event;
-        sdNormalizePassthroughEvent(event, type);
-        atomic_fetch_add_explicit(&gPassthroughNormCount, 1, memory_order_relaxed);
+        // Global rule ("宁可不开，绝不错杀"): never swallow/drop input if VHID backend goes offline.
+        resetHeldVHIDIfOffline(type);
         return event;
     }
 
@@ -485,15 +698,17 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         int64_t targetPid = CGEventGetIntegerValueField(event, 40);
         pid_t fp = atomic_load_explicit(&gFrontmostPid, memory_order_relaxed);
         if (targetPid > 0 && fp > 0 && targetPid != (int64_t)fp) {
-            if (tapId != 3 && hasAnn) return event;
+            if (shouldDeferNormalization(tapId, type, hasAnn)) return event;
             sdNormalizePassthroughEvent(event, type);
             atomic_fetch_add_explicit(&gPassthroughNormCount, 1, memory_order_relaxed);
             return event;
         }
     }
 
+    if (isMouseButtonOrMoveType(type)) sdRelayNotifySyntheticMouseWarp();
     SDRelayItem item;
-    int buildRc = buildRelayItemFromCGEvent(type, event, &item);
+    BOOL isFinal = !shouldDeferNormalization(tapId, type, hasAnn);
+    int buildRc = buildRelayItemFromCGEvent(type, event, &item, isFinal);
     if (buildRc == 1) {
         static int64_t lastLoggedSenderPid = -1;
         if (f41 != lastLoggedSenderPid) {
@@ -507,14 +722,14 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         return NULL; // Drop synthetic event; emitted natively via kernel IOHID
     } else if (buildRc == -1) {
         // Pure Unicode / Chinese / Emoji injection (no single USB HID usage code)
-        if (tapId != 3 && hasAnn) return event;
+        if (shouldDeferNormalization(tapId, type, hasAnn)) return event;
         sdNormalizePassthroughEvent(event, type);
         atomic_fetch_add_explicit(&gDroppedUnicode, 1, memory_order_relaxed);
         return event;
     }
 
     // No-op helper events (zero-delta scroll tick, unchanged FlagsChanged)
-    if (tapId != 3 && hasAnn) return event;
+    if (shouldDeferNormalization(tapId, type, hasAnn)) return event;
     sdNormalizePassthroughEvent(event, type);
     atomic_fetch_add_explicit(&gPassthroughNormCount, 1, memory_order_relaxed);
     return event;
@@ -523,12 +738,17 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
 static CGEventRef tapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     int cleanFastPath = 0;
     CGEventRef out = tapCallbackInner(proxy, type, event, refcon, &cleanFastPath);
-    if (__builtin_expect(!cleanFastPath && out != NULL && (intptr_t)refcon == 3 &&
+    const intptr_t tapId = (intptr_t)refcon;
+    const BOOL isExitTap = (type == kCGEventSystemDefined && sdMacOSExcludeSystemDefinedFromAnnotatedTap())
+        ? (tapId == 2)
+        : (tapId == 3);
+    if (__builtin_expect(!cleanFastPath && out != NULL && isExitTap &&
                          atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) &&
+                         atomic_load_explicit(&gTapReady, memory_order_relaxed) &&
                          atomic_load_explicit(&gInputMode, memory_order_relaxed) == SDInputModeKarabinerVHID &&
                          type != kCGEventTapDisabledByTimeout &&
                          type != kCGEventTapDisabledByUserInput, 0)) {
-        int ready = isKeyboardEventType(type)
+        int ready = isKeyboardOrSystemEventType(type)
             ? atomic_load_explicit(&gVHIDKbdReady, memory_order_relaxed)
             : atomic_load_explicit(&gVHIDMouseReady, memory_order_relaxed);
         if (!ready) return out;
@@ -574,7 +794,12 @@ static void *eventTapThread(void *arg) {
         CGEventMaskBit(kCGEventFlagsChanged)       |
         CGEventMaskBit(kCGEventSystemDefined);
 
+    const CGEventMask annotatedMask = sdMacOSExcludeSystemDefinedFromAnnotatedTap()
+        ? (mask & ~CGEventMaskBit(kCGEventSystemDefined))
+        : mask;
+
     while (1) {
+        atomic_store_explicit(&gTapInvalidated, 0, memory_order_release);
         CFMachPortRef tHID = CGEventTapCreate(kCGHIDEventTap,
                                               kCGHeadInsertEventTap,
                                               kCGEventTapOptionDefault,
@@ -586,54 +811,110 @@ static void *eventTapThread(void *arg) {
         CFMachPortRef tAnn = CGEventTapCreate(kCGAnnotatedSessionEventTap,
                                               kCGTailAppendEventTap,
                                               kCGEventTapOptionDefault,
-                                              mask, tapCallback, (void *)3);
-        if (tAnn || tSes || tHID) {
-            CFRunLoopSourceRef sHID = NULL, sSes = NULL, sAnn = NULL;
-            CFRunLoopRef rl = CFRunLoopGetCurrent();
+                                              annotatedMask, tapCallback, (void *)3);
 
-            pthread_mutex_lock(&gTapStateLock);
-            gTapHID        = tHID;
-            gTapSession    = tSes;
-            gTapAnnotated  = tAnn;
-            atomic_store(&gHasAnnotatedTap, tAnn ? 1 : 0);
-            atomic_store(&gTapLevel, (tHID && tSes && tAnn) ? 4 : (tAnn ? 3 : 1));
-            atomic_store(&gTapReady, 1);
-
-            if (tHID)   { sHID = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tHID,   0); CFRunLoopAddSource(rl, sHID, kCFRunLoopCommonModes); }
-            if (tSes)   { sSes = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tSes,   0); CFRunLoopAddSource(rl, sSes, kCFRunLoopCommonModes); }
-            if (tAnn)   { sAnn = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tAnn,   0); CFRunLoopAddSource(rl, sAnn, kCFRunLoopCommonModes); }
-
-            int curMode = atomic_load(&gInputMode);
-            syncTapEnableLocked(curMode);
-            pthread_mutex_unlock(&gTapStateLock);
-
-            sdLog("eventtap READY (vhid-rt hid=%d session=%d annotated=%d, mode=%s, prereq=%d), AXTrusted=%d",
-                  tHID ? 1 : 0, tSes ? 1 : 0, tAnn ? 1 : 0,
-                  sdInputModeKey(curMode), atomic_load(&gPrerequisitesReady), AXIsProcessTrusted() ? 1 : 0);
-
-            CFRunLoopRun();
-            sdLog("eventtap runloop exited, retrying");
-
+        // Ready invariant ("宁可不开，绝不错杀"): require all 3 taps as a complete set.
+        if (!(tHID && tSes && tAnn)) {
+            static int failLogs = 0;
+            if (failLogs++ < 5 || (failLogs % 30) == 0) {
+                sdLog("eventtap create incomplete (hid=%d session=%d annotated=%d, AXTrusted=%d): releasing partial taps, retry in 1s",
+                      tHID ? 1 : 0, tSes ? 1 : 0, tAnn ? 1 : 0,
+                      AXIsProcessTrusted() ? 1 : 0);
+            }
+            releaseTapPort(tHID);
+            releaseTapPort(tSes);
+            releaseTapPort(tAnn);
             pthread_mutex_lock(&gTapStateLock);
             atomic_store(&gTapReady, 0);
             atomic_store(&gTapLevel, 0);
             atomic_store(&gHasAnnotatedTap, 0);
             gTapHID = gTapSession = gTapAnnotated = NULL;
+            gTapRunLoop = NULL;
             pthread_mutex_unlock(&gTapStateLock);
-
-            if (sHID)   CFRelease(sHID);
-            if (sSes)   CFRelease(sSes);
-            if (sAnn)   CFRelease(sAnn);
-            if (tHID)   CFRelease(tHID);
-            if (tSes)   CFRelease(tSes);
-            if (tAnn)   CFRelease(tAnn);
-        } else {
-            static int failLogs = 0;
-            if (failLogs++ < 5 || (failLogs % 30) == 0) {
-                sdLog("eventtap create failed (AXTrusted=%d), retry in 2s", AXIsProcessTrusted() ? 1 : 0);
-            }
-            sleep(2);
+            sleep(1);
+            continue;
         }
+
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRunLoopSourceRef sHID = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tHID, 0);
+        CFRunLoopSourceRef sSes = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tSes, 0);
+        CFRunLoopSourceRef sAnn = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tAnn, 0);
+        if (!(sHID && sSes && sAnn)) {
+            static int srcFailLogs = 0;
+            if (srcFailLogs++ < 5 || (srcFailLogs % 30) == 0) {
+                sdLog("eventtap runloop source create incomplete (hid=%d session=%d annotated=%d): releasing, retry in 1s",
+                      sHID ? 1 : 0, sSes ? 1 : 0, sAnn ? 1 : 0);
+            }
+            if (sHID) CFRelease(sHID);
+            if (sSes) CFRelease(sSes);
+            if (sAnn) CFRelease(sAnn);
+            releaseTapPort(tHID);
+            releaseTapPort(tSes);
+            releaseTapPort(tAnn);
+            pthread_mutex_lock(&gTapStateLock);
+            atomic_store(&gTapReady, 0);
+            atomic_store(&gTapLevel, 0);
+            atomic_store(&gHasAnnotatedTap, 0);
+            gTapHID = gTapSession = gTapAnnotated = NULL;
+            gTapRunLoop = NULL;
+            pthread_mutex_unlock(&gTapStateLock);
+            sleep(1);
+            continue;
+        }
+
+        pthread_mutex_lock(&gTapStateLock);
+        if (atomic_load_explicit(&gTapInvalidated, memory_order_acquire)) {
+            pthread_mutex_unlock(&gTapStateLock);
+            sdLog("eventtap invalidated during rebuild; discarding and retrying");
+            CFRelease(sHID);
+            CFRelease(sSes);
+            CFRelease(sAnn);
+            releaseTapPort(tHID);
+            releaseTapPort(tSes);
+            releaseTapPort(tAnn);
+            continue;
+        }
+        gTapHID        = tHID;
+        gTapSession    = tSes;
+        gTapAnnotated  = tAnn;
+        gTapRunLoop    = rl;
+        atomic_store(&gHasAnnotatedTap, 1);
+        atomic_store(&gTapLevel, 4);
+        CFRunLoopAddSource(rl, sHID, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, sSes, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, sAnn, kCFRunLoopCommonModes);
+
+        int curMode = atomic_load(&gInputMode);
+        syncTapEnableLocked(curMode);
+        atomic_store(&gTapReady, 1);
+        pthread_mutex_unlock(&gTapStateLock);
+
+        sdLog("eventtap READY (vhid-rt hid=1 session=1 annotated=1, sysDefOnSession=%d, mode=%s, prereq=%d), AXTrusted=%d",
+              sdMacOSExcludeSystemDefinedFromAnnotatedTap() ? 1 : 0,
+              sdInputModeKey(curMode), atomic_load(&gPrerequisitesReady), AXIsProcessTrusted() ? 1 : 0);
+
+        while (!atomic_load_explicit(&gTapInvalidated, memory_order_acquire)) {
+            (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+        }
+        sdLog("eventtap runloop exited, retrying");
+
+        pthread_mutex_lock(&gTapStateLock);
+        atomic_store(&gTapReady, 0);
+        atomic_store(&gTapLevel, 0);
+        atomic_store(&gHasAnnotatedTap, 0);
+        gTapHID = gTapSession = gTapAnnotated = NULL;
+        gTapRunLoop = NULL;
+        pthread_mutex_unlock(&gTapStateLock);
+
+        CFRunLoopRemoveSource(rl, sHID, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, sSes, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, sAnn, kCFRunLoopCommonModes);
+        CFRelease(sHID);
+        CFRelease(sSes);
+        CFRelease(sAnn);
+        releaseTapPort(tHID);
+        releaseTapPort(tSes);
+        releaseTapPort(tAnn);
     }
     return NULL;
 }
