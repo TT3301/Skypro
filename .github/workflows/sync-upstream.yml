@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   sync:
+    # Failures stay silent (no failure mail); the daily assistant check repairs stuck forks.
+    continue-on-error: true
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
@@ -29,6 +31,7 @@ jobs:
           gh api -X POST "repos/$REPO/merge-upstream" -f branch="$branch" -q '"\(.merge_type): \(.message)"'
 
       - name: Mirror releases
+        if: always()
         run: |
           set -euo pipefail
           upstream=$(gh api "repos/$REPO" -q .parent.full_name)
