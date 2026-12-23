@@ -39,15 +39,18 @@ jobs:
           work=$(mktemp -d)
           failed=0
 
-          # Releases newer than the newest one already mirrored; on an empty fork
-          # that is every upstream release. The boundary release is kept so its
-          # missing assets still get repaired. Oldest first.
+          # Every upstream release the fork is missing, or whose asset set differs
+          # (repairs half-done runs and older releases published after newer ones).
+          # Oldest first.
           have=$(gh api --paginate "repos/$REPO/releases" -q '.[].tag_name')
+          fork_assets=$(gh api --paginate "repos/$REPO/releases" --jq '.[] | .tag_name + "\t" + ([.assets[] | select(.state == "uploaded") | .name] | sort | join(","))')
           todo=()
-          for tag in $(gh api "repos/$upstream/releases?per_page=100" -q '.[] | select(.draft | not) | .tag_name'); do
-            todo=("$tag" "${todo[@]}")
-            if grep -qxF "$tag" <<<"$have"; then break; fi
-          done
+          while IFS=$'\t' read -r tag assets; do
+            mine=$(awk -F'\t' -v t="$tag" '$1 == t {print $2}' <<<"$fork_assets")
+            if ! grep -qxF "$tag" <<<"$have" || [ "$mine" != "$assets" ]; then
+              todo=("$tag" "${todo[@]}")
+            fi
+          done < <(gh api "repos/$upstream/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name + "\t" + ([.assets[].name] | sort | join(","))')
 
           for tag in "${todo[@]}"; do
             src=$(gh api "repos/$upstream/releases/tags/$tag")
@@ -55,8 +58,7 @@ jobs:
               sha=$(gh api "repos/$upstream/commits/$tag" -q .sha)
               jq -r '.body // ""' <<<"$src" > "$work/notes.md"
               name=$(jq -r '.name // ""' <<<"$src")
-              flags=(--target "$sha" --title "${name:-$tag}" --notes-file "$work/notes.md")
-              [ "$tag" = "$latest" ] && flags+=(--latest)
+              flags=(--target "$sha" --title "${name:-$tag}" --notes-file "$work/notes.md" --latest="$([ "$tag" = "$latest" ] && echo true || echo false)")
               [ "$(jq -r .prerelease <<<"$src")" = true ] && flags+=(--prerelease)
               gh release create "$tag" -R "$REPO" "${flags[@]}" || { echo "::error::create $tag failed"; failed=1; continue; }
               echo "created $tag"
