@@ -13,6 +13,12 @@ extern _Atomic int     gVHIDKbdReady;
 extern _Atomic int64_t gVHIDMouseDevID;
 extern _Atomic int64_t gVHIDKbdDevID;
 
+// Lock-free VHID IORegistryEntryID matchers (supports multiple DriverKit service instances)
+int  sdVHIDHasMouseDevID(void);
+int  sdVHIDHasKbdDevID(void);
+int  sdVHIDMatchesMouseDevID(int64_t f87);
+int  sdVHIDMatchesKbdDevID(int64_t f87);
+
 // Dedicated lock-free channel for hidRelayThread only
 int  sdVHIDRelayRequest(const SDBridgeRequest *req);
 

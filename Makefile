@@ -1,10 +1,9 @@
 CC            := /usr/bin/clang
 ARCH          := -arch arm64 -mmacosx-version-min=13.0
 TEST_BIN      := test_hid_protocols
-HUMAN_BIN     := test_human_mouse
 TESTER_BIN    := test_classifier
 
-.PHONY: all build test e2e clean
+.PHONY: all build test test-ui pointer-check e2e clean
 
 all: build
 
@@ -16,9 +15,14 @@ test: build
 	$(CC) $(ARCH) -O2 -Wall -Wextra -Isrc/common -framework CoreGraphics \
 		-o $(TEST_BIN) tests/test_hid_protocols.c
 	./$(TEST_BIN) ./SkyproHIDBridge
-	$(CC) $(ARCH) -O2 -Wall -Wextra -Isrc/common \
-		-o $(HUMAN_BIN) src/common/sd_human_mouse.c tests/test_human_mouse.c -lm
-	./$(HUMAN_BIN)
+	$(CC) $(ARCH) -O2 -Wall -Wextra -Isrc/common -framework Foundation -framework IOKit \
+		-o .build/test_status_snapshot tests/test_status_snapshot.m
+	.build/test_status_snapshot
+	/usr/bin/swiftc -O -swift-version 5 -warnings-as-errors \
+		-target arm64-apple-macos13.0 -module-cache-path .build/modcache \
+		src/ui/InputActivity.swift tests/test_input_activity.swift -o .build/test_input_activity
+	.build/test_input_activity
+	python3 tests/test_pointer_latency.py
 	swiftc -O -swift-version 5 -warnings-as-errors \
 		-target arm64-apple-macos13.0 \
 		-module-cache-path .build/modcache \
@@ -37,8 +41,23 @@ test: build
 		.build/test_$$name; \
 	done
 
+# Offscreen AppKit test. Requires a GUI session, no input permissions.
+test-ui:
+	@mkdir -p .build
+	/usr/bin/swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors \
+		-target arm64-apple-macos13.0 -module-cache-path .build/modcache \
+		$(filter-out tester/src/main.swift,$(wildcard tester/src/*.swift)) \
+		tester/tests/test_log_display.swift -o .build/test_log_display
+	.build/test_log_display
+
+pointer-check:
+	@mkdir -p .build
+	$(CC) $(ARCH) -O2 -Wall -Wextra -framework CoreFoundation -framework CoreGraphics \
+		tests/pointer_latency.c -o .build/pointer_latency
+	python3 tests/pointer_latency.py $(or $(SECONDS_TO_SAMPLE),90) $(or $(POINTER_MODE),both)
+
 e2e:
 	python3 tests/run_e2e_suite.py
 
 clean:
-	rm -rf .build Skypro.app SkyproTester.app SkyPro.app SkyDriver.app SkyproHIDBridge SkyProHIDBridge SkyDriverHIDBridge $(TEST_BIN) $(HUMAN_BIN) $(TESTER_BIN)
+	rm -rf .build Skypro.app SkyproTester.app SkyPro.app SkyDriver.app SkyproHIDBridge SkyProHIDBridge SkyDriverHIDBridge $(TEST_BIN) $(TESTER_BIN)

@@ -36,11 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var copyLogBtn: NSButton!
     private var clearLogBtn: NSButton!
     private var logScrollView: NSScrollView!
-    private var logTextView: NSTextView!
+    private(set) var logTextView: NSTextView!
     private var scrollToBottomBtn: NSButton!
 
     // Runtime state
-    private let logWriter = EventLogWriter()
+    let logWriter = EventLogWriter()
     private var localMonitor: Any?
     private var parentExitSource: DispatchSourceProcess?
     private var logScrollObservers: [NSObjectProtocol] = []
@@ -62,12 +62,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var noDeviceEvents = 0
     private var userDataEvents = 0
     private var nonEventActions = 0
-    private var logLineCount = 0
+    private let logFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+    private var pendingLogLines: [(String, NSColor)] = []
+    private var logDisplayTimer: Timer?
+    // NSTextStorage uses UTF-16 offsets. A record may itself contain line breaks.
+    private var displayedLengths: [Int] = []
+    private var logLineCount: Int { displayedLengths.count }
     private let maxLogLines = 800
     private let maxPausedLogLines = 3000
 
     private var lastPointerRecord: EventRecord?
     private var lastKeyRecord: EventRecord?
+    private var lastModifierRecord: EventRecord?
 
     private let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -82,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         installParentLifecycleMonitor()
         setupMainMenu()
         buildUI()
+        window.makeKeyAndOrderFront(nil)
         logWriter.reset()
         installEventMonitor()
         appendSystemLog("SkyproTester 已启动 | pid=\(getpid()) | 默认开启防截屏 (sharingType=none)")
@@ -124,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             NotificationCenter.default.removeObserver(obs)
         }
         logScrollObservers.removeAll()
+        logDisplayTimer?.invalidate()
+        logWriter.flush()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -156,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     // MARK: - UI Construction
 
-    private func buildUI() {
+    func buildUI() {
         let winW: CGFloat = 960
         let winH: CGFloat = 780
         window = NSWindow(
@@ -428,11 +437,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         logTextView.isEditable = false
         logTextView.isSelectable = true
         logTextView.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
-        logTextView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        logTextView.font = logFont
         logTextView.textContainerInset = NSSize(width: 8, height: 8)
         logTextView.isHorizontallyResizable = true
         logTextView.textContainer?.widthTracksTextView = false
         logTextView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        // Evicting the first record must not re-typeset hundreds of offscreen rows.
+        logTextView.layoutManager?.allowsNonContiguousLayout = true
         logScrollView.documentView = logTextView
         cv.addSubview(logScrollView)
 
@@ -449,7 +460,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         updateSharingDisplay()
         updateStatsLabel()
-        window.makeKeyAndOrderFront(nil)
     }
 
     private func installLogScrollObservers() {
@@ -519,15 +529,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func scrollLogToBottomProgrammatically() {
+        let prevProg = isProgrammaticLogScroll
         isProgrammaticLogScroll = true
-        if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
-            lm.ensureLayout(for: tc)
+        defer { isProgrammaticLogScroll = prevProg }
+        let end = logTextView.textStorage?.length ?? 0
+        if end > 0 {
+            logTextView.layoutManager?.ensureLayout(forCharacterRange: NSRange(location: end - 1, length: 1))
         }
-        logTextView.scrollToEndOfDocument(nil)
-        isProgrammaticLogScroll = false
+        logTextView.scrollRangeToVisible(NSRange(location: end, length: 0))
     }
 
-    @objc private func onJumpLogToBottom() {
+    @objc func onJumpLogToBottom() {
+        flushLogDisplay()
         logPinnedToBottom = true
         isUserScrollingLog = false
         pendingUnreadLogs = 0
@@ -545,16 +558,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let clip = logScrollView.contentView
         let oldOrigin = clip.bounds.origin
         let oldDocH = logScrollView.documentView?.bounds.height ?? 0
-        while logLineCount > limit {
-            let s = storage.string as NSString
-            if s.length == 0 {
-                logLineCount = 0
-                break
-            }
-            let range = s.lineRange(for: NSRange(location: 0, length: 0))
-            storage.deleteCharacters(in: range)
-            logLineCount -= 1
-        }
+        let excess = logLineCount - limit
+        let prefixLength = displayedLengths.prefix(excess).reduce(0, +)
+        displayedLengths.removeFirst(excess)
+        storage.deleteCharacters(in: NSRange(location: 0, length: prefixLength))
         if preserveScrollPosition {
             if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
                 lm.ensureLayout(for: tc)
@@ -662,13 +669,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             t == .mouseMoved || t == .leftMouseDragged ||
             t == .rightMouseDragged || t == .otherMouseDragged
         )
-        // Always visualize live cursor trajectory inside ClickTargetView even when Move logs are muted.
-        if isMoveOrDrag, event.window === self.window, let cv = window.contentView {
-            let ptInPad = clickPad.convert(event.locationInWindow, from: cv)
-            if clickPad.bounds.contains(ptInPad) {
-                clickPad.recordTrailPoint(pointInSelf: ptInPad)
-            }
-        }
         if isMoveOrDrag && ignoreMoveCheck.state == .on {
             return
         }
@@ -812,6 +812,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
         } else if t == .keyDown {
             lastKeyRecord = rec
+        } else if t == .flagsChanged {
+            lastModifierRecord = rec
         }
 
         totalEvents += 1
@@ -823,11 +825,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         case .nonEventAction:     nonEventActions += 1
         case .neutralInfo:        break
         }
-        updateStatsLabel()
-        updateVerdictBanner(rec)
-
         let f87Hex = EventClassifier.formatDeviceID(f87)
         let f42Text = EventClassifier.formatUserData(f42)
+        updateVerdictBanner(rec, device: f87Hex, userData: f42Text)
         let posOrKey: String
         if isMouse {
             posOrKey = String(format: "win(%.0f,%.0f) scr(%.0f,%.0f)", winPt.x, winPt.y, scrPt.x, scrPt.y)
@@ -905,13 +905,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     // MARK: - Banner & Counters
 
-    private func updateVerdictBanner(_ rec: EventRecord) {
-        let f87Hex = EventClassifier.formatDeviceID(rec.f87)
-        let f42Text = EventClassifier.formatUserData(rec.f42)
-        verdictBanner.layer?.backgroundColor = rec.verdict.bannerBgColor.cgColor
-        verdictBanner.layer?.borderColor = rec.verdict.bannerBorderColor.cgColor
-        verdictTitleLabel.stringValue = "[\(rec.verdict.tag)] \(rec.eventName) @ \(rec.targetName) — \(rec.sourceVerdict)"
-        verdictDetailLabel.stringValue = "来源=\(rec.sourceLabel) | f41=\(rec.f41) | f87=\(f87Hex) | f45=\(ProcessResolver.stateIDDescription(rec.f45)) | f42=\(f42Text)"
+    private func updateVerdictBanner(_ rec: EventRecord, device: String, userData: String) {
+        let title = "[\(rec.verdict.tag)] \(rec.eventName) @ \(rec.targetName) — \(rec.sourceVerdict)"
+        let detail = "来源=\(rec.sourceLabel) | f41=\(rec.f41) | f87=\(device) | f45=\(ProcessResolver.stateIDDescription(rec.f45)) | f42=\(userData)"
+        guard title != verdictTitleLabel.stringValue || detail != verdictDetailLabel.stringValue else { return }
+        updateBannerForAction(title: title, detail: detail, verdict: rec.verdict)
     }
 
     private func updateBannerForAction(title: String, detail: String, verdict: EventVerdict) {
@@ -1024,6 +1022,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         if let k = lastKeyRecord, now - k.timestamp < 0.8 {
             method = "键盘输入 ← \(k.sourceLabel)"
             color = k.verdict.logColor
+        } else if let m = lastModifierRecord, now - m.timestamp < 0.35, lastKeyRecord != nil {
+            method = "输入法上屏/切换(\(m.keyDesc)) ← \(m.sourceLabel)"
+            color = m.verdict.logColor
         } else if let p = lastPointerRecord, now - p.timestamp < 0.8 {
             method = "鼠标粘贴/拖拽 ← \(p.sourceLabel)"
             color = NSColor(calibratedRed: 0.98, green: 0.82, blue: 0.38, alpha: 1.0)
@@ -1312,15 +1313,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // MARK: - Log Utilities
 
     @objc private func onCopyLogs() {
+        flushLogDisplay()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(logTextView.string, forType: .string)
         statusLabel.stringValue = "已复制全部事件日志到剪贴板"
     }
 
-    @objc private func onClearLogs() {
+    @objc func onClearLogs() {
+        logDisplayTimer?.invalidate()
+        logDisplayTimer = nil
+        pendingLogLines.removeAll(keepingCapacity: true)
+        displayedLengths.removeAll(keepingCapacity: true)
         logTextView.string = ""
-        logLineCount = 0
         logPinnedToBottom = true
         isUserScrollingLog = false
         pendingUnreadLogs = 0
@@ -1333,6 +1338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         nonEventActions = 0
         lastPointerRecord = nil
         lastKeyRecord = nil
+        lastModifierRecord = nil
         clickPad.clearMarkers()
         logWriter.reset()
         updateStatsLabel()
@@ -1362,55 +1368,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         appendLogLine("\(timeStr) [ℹ️系统] \(msg)", color: NSColor(calibratedWhite: 0.72, alpha: 1.0))
     }
 
-    private func appendLogLine(_ line: String, color: NSColor) {
+    func appendLogLine(_ line: String, color: NSColor) {
+        // Record each event immediately. Only the visual updates share a frame.
         logWriter.appendLineAsync(line)
+        pendingLogLines.append((line, color))
+        guard logDisplayTimer == nil else { return }
+        let hz = window.screen?.maximumFramesPerSecond ?? 60
+        let deadline = Date(timeIntervalSinceNow: 1 / Double(max(60, hz)))
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            self?.flushLogDisplay()
+        }
+        logDisplayTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
+    func flushLogDisplay() {
+        logDisplayTimer?.invalidate()
+        logDisplayTimer = nil
+        guard !pendingLogLines.isEmpty, let storage = logTextView.textStorage else { return }
+        let lines = pendingLogLines
+        pendingLogLines = []
+        updateStatsLabel()
         let hasSelection = logTextView.selectedRange().length > 0
         let mouseDownInLog: Bool = {
-            guard NSEvent.pressedMouseButtons != 0, let win = window else { return false }
+            guard let win = window, win.isVisible, NSEvent.pressedMouseButtons != 0 else { return false }
             let pt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
             let local = logScrollView.convert(pt, from: nil)
             return logScrollView.bounds.contains(local)
         }()
         let atBottom = isLogScrolledNearBottom()
-        let shouldAutoScroll = logPinnedToBottom && !isUserScrollingLog && !hasSelection && !mouseDownInLog && atBottom
-
-        let attr = NSAttributedString(
-            string: line + "\n",
-            attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
-                .foregroundColor: color
-            ]
-        )
+        // Noncontiguous text layout can refine the estimated document height
+        // between batches. Keep following until the scroll observer unpins us.
+        let shouldAutoScroll = logPinnedToBottom && !isUserScrollingLog && !hasSelection && !mouseDownInLog
 
         let prevProg = isProgrammaticLogScroll
         isProgrammaticLogScroll = true
-        if let storage = logTextView.textStorage {
+        defer { isProgrammaticLogScroll = prevProg }
+        storage.beginEditing()
+        for (line, color) in lines {
+            let attr = NSAttributedString(string: line + "\n", attributes: [
+                .font: logFont, .foregroundColor: color
+            ])
             storage.append(attr)
-            logLineCount += 1
-            if shouldAutoScroll {
-                trimExcessLogLinesIfAllowed(limit: maxLogLines, preserveScrollPosition: false)
-            } else if logLineCount > maxPausedLogLines && !hasSelection {
-                trimExcessLogLinesIfAllowed(limit: maxPausedLogLines, preserveScrollPosition: true)
-            }
+            displayedLengths.append(attr.length)
         }
+        storage.endEditing()
         if shouldAutoScroll {
-            if let lm = logTextView.layoutManager, let tc = logTextView.textContainer {
-                lm.ensureLayout(for: tc)
-            }
-            logTextView.scrollToEndOfDocument(nil)
-            isProgrammaticLogScroll = prevProg
+            trimExcessLogLinesIfAllowed(limit: maxLogLines, preserveScrollPosition: false)
+            scrollLogToBottomProgrammatically()
             if !scrollToBottomBtn.isHidden {
                 pendingUnreadLogs = 0
                 scrollToBottomBtn.isHidden = true
             }
         } else {
-            isProgrammaticLogScroll = prevProg
+            if logLineCount > maxPausedLogLines && !hasSelection {
+                trimExcessLogLinesIfAllowed(limit: maxPausedLogLines, preserveScrollPosition: true)
+            }
             // Only unpin permanently if user actually scrolled away from bottom; transient click/selection
             // pauses this append without trapping the view when the user releases at the bottom.
             if !atBottom {
                 logPinnedToBottom = false
-                pendingUnreadLogs += 1
+                pendingUnreadLogs += lines.count
                 updateScrollToBottomButton()
             }
         }

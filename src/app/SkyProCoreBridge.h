@@ -26,7 +26,6 @@ typedef struct {
 
     int32_t  mirrorEnabled;
     int32_t  vhidInputEnabled;
-    int32_t  humanizeMouseEnabled;
     int32_t  tapReady;
     int32_t  mirrorWindows;
     int32_t  protectedWindows;
@@ -40,7 +39,6 @@ void sdCorePollSnapshot(SkyProStatusSnapshot *outSnap);
 void sdCoreSetFrontmostPid(pid_t pid);
 void sdCoreSetMirrorEnabled(bool enabled);
 void sdCoreSetVHIDInputEnabled(bool enabled);
-void sdCoreSetHumanizeMouseEnabled(bool enabled);
 void sdCoreForceLockAndClearMirrors(void);
 void sdCoreReleaseForceLock(void);
 void sdCoreProbeVHIDNow(void);

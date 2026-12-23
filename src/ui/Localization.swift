@@ -52,8 +52,28 @@ final class L10n: ObservableObject {
         if let localeObserver { notifications.removeObserver(localeObserver) }
     }
 
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z")) ? (byte | 0x20) : byte
+    }
+
+    // Zero-allocation ASCII prefix check (absorbed from PR #14's panel_language algorithm),
+    // falling back to Swift's Unicode-aware prefix check for any non-ASCII tag (e.g. "zh\u{301}").
     static func detectSystemLanguage(in languages: [String] = Locale.preferredLanguages) -> ResolvedLanguage {
         for code in languages {
+            var copy = code
+            let asciiMatch: ResolvedLanguage?? = copy.withUTF8 { bytes in
+                guard bytes.allSatisfy({ $0 < 128 }) else { return nil }
+                guard bytes.count >= 2 else { return .some(nil) }
+                let b0 = asciiLower(bytes[0])
+                let b1 = asciiLower(bytes[1])
+                if b0 == UInt8(ascii: "z") && b1 == UInt8(ascii: "h") { return .some(.zh) }
+                if b0 == UInt8(ascii: "e") && b1 == UInt8(ascii: "n") { return .some(.en) }
+                return .some(nil)
+            }
+            if let resolved = asciiMatch {
+                if let match = resolved { return match }
+                continue
+            }
             let lower = code.lowercased()
             if lower.hasPrefix("zh") {
                 return .zh
@@ -116,7 +136,7 @@ final class L10n: ObservableObject {
 enum AppVersion {
     static var current: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.4"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.5"
     }
 
     // Only borrow UTF-8 storage inside withUTF8. Non-ASCII tags need Swift's

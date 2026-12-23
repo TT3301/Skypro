@@ -185,7 +185,7 @@ cleanup_user_residue() {
   fi
 
   # Keys used in this domain: SDLogDirUUID, SDLogFileUUID, SDControlSocketUUID, SDControlSocketPath,
-  # SDMirrorEnabled, SDInputMode, SDHumanizeMouse, SDAutoCheckUpdates, SDLanguageSetting.
+  # SDMirrorEnabled, SDInputMode, SDAutoCheckUpdates, SDLanguageSetting.
   if sudo -H -u "$user" /usr/bin/defaults delete com.skypro.app >/dev/null 2>&1; then
     echo "Removed per-user com.skypro.app preferences for ${user}."
   elif [[ ! -L "${home}/Library" && ! -L "${home}/Library/Preferences" && -f "$pref_plist" && ! -L "$pref_plist" ]]; then

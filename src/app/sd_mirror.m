@@ -66,6 +66,7 @@ typedef struct {
     CGWindowID wid;
     CGRect     lastFrame;
     uint64_t   lastMoveUsec;
+    int        reorderRetries;
 } SDMotionTrack;
 
 typedef struct {
@@ -434,6 +435,7 @@ static SDMotionTrack *findOrAddMotionTrack(CGWindowID wid, CGRect curFrame, BOOL
         t->wid = wid;
         t->lastFrame = curFrame;
         t->lastMoveUsec = 0;
+        t->reorderRetries = 0;
         *isNew = YES;
         return t;
     }
@@ -454,6 +456,20 @@ static void pruneMotionTracks(const SDWinInfo *wins, int nw) {
         }
     }
     gMotionTrackCount = out;
+}
+
+static uint64_t sdMirrorInputIdleUsec(uint64_t now) {
+    uint64_t lastAct = atomic_load_explicit(&gLastInputActivityUsec, memory_order_relaxed);
+    uint64_t tapIdle = (lastAct != 0 && now >= lastAct) ? (now - lastAct) : 10000000ULL;
+    // Also query CoreGraphics's lock-free session input idle clock so Mirror-Only mode
+    // (when CGEventTaps are disabled) and pointer hover still ramp smoothly to 30 FPS.
+    CFTimeInterval cgSecs = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+    if (isfinite(cgSecs) && cgSecs >= 0.0 && cgSecs < 10.0) {
+        uint64_t cgIdle = (uint64_t)(cgSecs * 1000000.0);
+        if (cgIdle < tapIdle) return cgIdle;
+    }
+    return tapIdle;
 }
 
 static BOOL rectRoughlyEqual(CGRect a, CGRect b) {
@@ -634,7 +650,16 @@ static void *captureThread(void *arg) {
                     }
                 }
                 BOOL needsReorder = (mwid == 0) || (mZ != wins[i].zIndex + 1);
-                if (isNew || needsReorder) anyNewOrReorder = YES;
+                if (mt) {
+                    if (needsReorder) {
+                        if (mt->reorderRetries < 4) mt->reorderRetries++;
+                    } else {
+                        mt->reorderRetries = 0;
+                    }
+                }
+                if (isNew || (needsReorder && (!mt || mt->reorderRetries <= 3))) {
+                    anyNewOrReorder = YES;
+                }
 
                 CGImageRef img = NULL;
                 if (!moving) {
@@ -676,8 +701,7 @@ static void *captureThread(void *arg) {
             for (int i = 0; i < nw; i++) {
                 if (wins[i].ownerPid == fp) { protectedIsFront = YES; break; }
             }
-            uint64_t lastAct = atomic_load_explicit(&gLastInputActivityUsec, memory_order_relaxed);
-            uint64_t idleUsec = (lastAct != 0 && now >= lastAct) ? (now - lastAct) : 10000000ULL;
+            uint64_t idleUsec = sdMirrorInputIdleUsec(now);
 
             useconds_t sleepUs;
             if (anyMoving) {

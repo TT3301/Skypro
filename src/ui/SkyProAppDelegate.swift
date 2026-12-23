@@ -17,6 +17,7 @@ private final class SkyproPopoverPanel: NSPanel {
 @MainActor
 final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let viewModel = SkyProViewModel()
+    private let inputActivity = InputActivity()
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -29,6 +30,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var mainPanel: SkyproPopoverPanel?
     private var hostingView: NSHostingView<SkyProRootView>?
     private var lastPanelReadyState: Bool?
+    private var panelLayoutPending = false
     private var workspaceObserver: NSObjectProtocol?
     private var statusWinMoveObserver: NSObjectProtocol?
     private var screenChangeObserver: NSObjectProtocol?
@@ -65,12 +67,12 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
 
         viewModel.onSnapshotUpdated = { [weak self] vm in
+            self?.inputActivity.update(ready: vm.allReady, inputEnabled: vm.vhidInputEnabled)
             self?.syncMenuAndWindow(vm)
         }
         L10n.shared.onChanged = { [weak self] in
             guard let self = self else { return }
             self.syncMenuAndWindow(self.viewModel)
-            self.reanchorPanel(animate: false)
         }
 
         setupMainAppMenu()
@@ -82,11 +84,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                if self?.mainPanel?.isVisible == true {
-                    self?.reanchorPanel(animate: false)
-                }
-            }
+            MainActor.assumeIsolated { self?.schedulePanelLayout() }
         }
 
         // macOS places NSStatusItem windows asynchronously after launch; show immediately
@@ -118,6 +116,8 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        viewModel.onSnapshotUpdated = nil
+        inputActivity.stop()
         removeOutsideClickMonitor()
         if let obs = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
@@ -144,7 +144,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self, self.mainPanel?.isVisible == true else { return }
-                self.reanchorPanel(animate: false)
+                self.reanchorPanel(animate: false, refit: false)
             }
         }
     }
@@ -421,14 +421,18 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         checkUpdateMenuItem?.title = l.s("检查更新…", "Check for Updates…")
         quitMenuItem?.title        = l.s("退出 Skypro", "Quit Skypro")
 
-        if let p = mainPanel, p.isVisible {
-            let stateChanged = (lastPanelReadyState != vm.allReady)
-            lastPanelReadyState = vm.allReady
-            DispatchQueue.main.async { [weak self] in
-                self?.reanchorPanel(animate: stateChanged)
-            }
-        } else {
-            lastPanelReadyState = vm.allReady
+        schedulePanelLayout()
+    }
+
+    // Give SwiftUI one run-loop turn to apply all pending changes before measuring.
+    private func schedulePanelLayout() {
+        guard mainPanel?.isVisible == true, !panelLayoutPending else { return }
+        panelLayoutPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.panelLayoutPending = false
+            guard self.mainPanel?.isVisible == true else { return }
+            self.reanchorPanel(animate: self.lastPanelReadyState != self.viewModel.allReady)
         }
     }
 
@@ -438,8 +442,6 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let p = mainPanel {
             return p
         }
-        lastPanelReadyState = viewModel.allReady
-
         let p = SkyproPopoverPanel(
             contentRect: NSRect(x: 0, y: 0, width: SkyProWindowMetrics.width, height: 260),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -464,10 +466,8 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if #available(macOS 13.3, *) {
             host.safeAreaRegions = []
         }
-        host.layoutSubtreeIfNeeded()
-        let fit = host.fittingSize
-        let h = max(140, ceil(fit.height))
-        host.frame = NSRect(x: 0, y: 0, width: SkyProWindowMetrics.width, height: h)
+        // showAnchoredPanel measures the attached host after refreshing the model.
+        host.frame = NSRect(origin: .zero, size: p.frame.size)
         host.autoresizingMask = [.width, .height]
         p.contentView = host
         hostingView = host
@@ -495,16 +495,21 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return PanelGeometry.fallbackFrame(size: size, visible: NSScreen.main?.visibleFrame ?? PanelGeometry.defaultFrame)
     }
 
-    private func reanchorPanel(animate: Bool) {
+    private func reanchorPanel(animate: Bool, refit: Bool = true) {
         guard let p = mainPanel, let host = hostingView else { return }
-        host.layoutSubtreeIfNeeded()
-        let h = max(140, ceil(host.fittingSize.height))
+        var h = p.frame.height
+        if refit {
+            lastPanelReadyState = viewModel.allReady
+            host.layoutSubtreeIfNeeded()
+            h = max(140, ceil(host.fittingSize.height))
+        }
         let targetFrame = computeAnchoredFrame(forWidth: SkyProWindowMetrics.width, height: h)
-        if abs(p.frame.origin.x - targetFrame.origin.x) > 0.5 ||
-           abs(p.frame.origin.y - targetFrame.origin.y) > 0.5 ||
-           abs(p.frame.size.height - targetFrame.size.height) > 0.5 {
+        if abs(p.frame.size.height - targetFrame.size.height) > 0.5 {
             p.setFrame(targetFrame, display: true, animate: animate)
             host.frame = NSRect(x: 0, y: 0, width: SkyProWindowMetrics.width, height: h)
+        } else if abs(p.frame.origin.x - targetFrame.origin.x) > 0.5 ||
+                  abs(p.frame.origin.y - targetFrame.origin.y) > 0.5 {
+            p.setFrameOrigin(targetFrame.origin)
         }
     }
 

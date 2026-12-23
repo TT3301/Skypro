@@ -13,7 +13,6 @@ SkyproHIDBridge
 SkyProHIDBridge
 SkyDriverHIDBridge
 test_hid_protocols
-test_human_mouse
 test_classifier
 *.pkg
 __pycache__/

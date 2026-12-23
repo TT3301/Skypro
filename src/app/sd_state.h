@@ -41,7 +41,6 @@ void sdSavePrefs(void);
 extern _Atomic int   gPrerequisitesReady; // 1 only when Screen Recording + AX + Kernel VHID are ALL active
 extern _Atomic int   gMirrorEnabled;
 extern _Atomic int   gInputMode;
-extern _Atomic int   gHumanizeMouse; // 1 = Bézier arc + AR(1) micro-jitter + probabilistic overshoot
 extern _Atomic pid_t gFrontmostPid;
 extern _Atomic int   gSLSOk;
 extern _Atomic int   gTapReady;
@@ -70,6 +69,8 @@ extern _Atomic unsigned long long gCapturedFrames;
 extern _Atomic unsigned long long gCaptureFails;
 extern _Atomic unsigned long long gCaptureCalls;
 extern _Atomic unsigned long long gMode2ARelayCount;
+extern _Atomic unsigned long long gVHIDMouseMoveCount;
+extern _Atomic unsigned long long gWarpFallbackCount;
 extern _Atomic unsigned long long gDroppedUnicode;
 extern _Atomic unsigned long long gPassthroughNormCount;
 extern _Atomic unsigned long long gExitFixCount;

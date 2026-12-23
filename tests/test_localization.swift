@@ -71,6 +71,21 @@ struct LocalizationTests {
         let before = reads
         notify()
         precondition(reads == before)
+
+        // Direct detectSystemLanguage edge cases (ASCII fast path + non-ASCII grapheme fallback)
+        let languageCases: [([String], ResolvedLanguage)] = [
+            ([], .en),
+            (["fr", "ZH-HK", "en"], .zh),
+            (["en-us", "zh"], .en),
+            (["zh\u{301}", "en"], .en),
+            (["EN\u{301}", "zh"], .zh),
+            (["e", "z", "中文", "zh"], .zh),
+            (["ja-JP", "de-DE"], .en),
+        ]
+        for (codes, expected) in languageCases {
+            precondition(L10n.detectSystemLanguage(in: codes) == expected,
+                         "detectSystemLanguage(\(codes)) != \(expected)")
+        }
         print("[PASS] Language cache, locale notifications, manual selection and synchronous reads")
     }
 }

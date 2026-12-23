@@ -38,7 +38,7 @@
   - App logs: `~/Library/Logs/<uuid>/<uuid>.log` (`0700` / `0600`)
   - System support, LaunchDaemons & daemon logs: randomized UUIDs at install time
 - **Architecture**: **Swift (SwiftUI) + Objective-C/C Hybrid** — Native macOS SwiftUI frontend with System Settings docked drag-to-grant permission helper, paired with a zero-overhead `-O3` Objective-C/C real-time engine.
-- **Dual Independent Switches, 3-State Icon & Experimental Humanized Cursor** — Independently toggle **Window Mirror** and **Kernel Virtual HID** in the popover (status bar plane shows hollow `0/2`, half-filled `1/2`, or solid `2/2`), with a single **Enable All / Pause All** menu toggle; **`⋯ → Experimental`** offers a decoupled **[Experimental] Humanized Cursor** (Bézier arc, micro-jitter, natural overshoot, off by default). Strictly obeys **"never false-kill"** (never blocks macOS volume/brightness keys or third-party IME modifier events).
+- **Independent Switches and 3-State Icon** — Independently toggle **Window Mirror** and **Kernel Virtual HID** in the popover (status bar plane shows hollow `0/2`, half-filled `1/2`, or solid `2/2`), with a single **Enable All / Pause All** menu toggle. Strictly obeys **"never false-kill"** (never blocks macOS volume/brightness keys or third-party IME modifier events).
 - **Built-In Lifecycle-Bound Test Panel** — Click **Test** in the popover to open the embedded independent test window (single download, zero extra permissions); the button flips to **Close Test** while active and exits automatically with Skypro.
 - **Hardened IPC & Supply Chain** — Owner-only `0600` + `getpeereid` peer-UID authentication on both control and bridge sockets; pinned **SHA-256 + Apple notarized Team ID** verification for the bundled driver `.pkg`; manifest-aware uninstall preserves pre-existing standalone Karabiner installations.
 - **Centralized macOS Compatibility Layer** — OS-version-specific policies (such as `0x4` on macOS 13–14 vs `0x5` on macOS 15+ / 26+ window capture and media-key handling) are centrally managed in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -60,7 +60,7 @@
 
 ## Quick Start
 
-1. Download **`Skypro-v0.0.4-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
+1. Download **`Skypro-v0.0.5-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
 2. Launch `Skypro.app`, grant **Screen Recording** & **Accessibility**, and click **Install** for the Kernel Virtual HID driver.
 3. Approve the driver in **System Settings → General → Login Items & Extensions → Driver Extensions**, then click **Test** in the panel to verify anti-screenshot and kernel HID before/after yourself.
 
@@ -85,8 +85,15 @@ sudo /Applications/Skypro.app/Contents/Resources/uninstall_vhid.sh
 ```bash
 ./build.sh        # Build all-in-one Skypro.app (with built-in test panel) & SkyproHIDBridge
 make test         # Keymap, Karabiner v9 loopback, randomized socket & classifier unit tests
+make test-ui      # Offscreen log window checks in a macOS GUI session, no input events
+make pointer-check # Compare pointer event delivery with virtual HID on and off
+make pointer-check POINTER_MODE=vhid # Measure with virtual HID already enabled, no switching
 make e2e          # 32-case live E2E suite (click "Test" in Skypro first)
 ```
+
+`make test-ui` checks log order, colors, scrolling and file integrity with 1,200 records, then verifies selection, the 3,000-record paused history limit and clearing. The timing covers log processing in the test window only. Pointer latency and display frame rate require separate measurements.
+
+`make pointer-check` requires an existing Input Monitoring grant. With Skypro running, leave the mirror setting unchanged. Move the pointer on the desktop in both virtual HID modes, switching manually. The probe reads timestamps and application status without recording coordinates or changing settings. It stops at 300 samples per mode or 90 seconds. The results measure event age at the system listener and exclude display latency.
 
 ---
 
@@ -107,6 +114,7 @@ Thank you to everyone who has contributed to Skypro:
 - [@Astro0701](https://github.com/Astro0701) — macOS 15+ window-capture mirroring fix, IPC/socket hardening & core state-machine stability (PR #4)
 - [@hnzqcxy](https://github.com/hnzqcxy) (Zoss) — Restored macOS system volume & brightness key response (PR #8)
 - [@yishu-ziyu](https://github.com/yishu-ziyu) (yishu) — Pass through standard macOS Input Method synthetic events to prevent stuck virtual modifiers (PR #9)
+- [@wmc837911722-del](https://github.com/wmc837911722-del) — Menu bar panel version comparison, locale caching & placement optimization ideas (Issue #13, PR #14)
 
 ---
 

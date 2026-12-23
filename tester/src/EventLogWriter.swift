@@ -73,6 +73,11 @@ final class EventLogWriter {
         }
     }
 
+    /// Wait for queued writes on orderly shutdown, never on the per-event path.
+    func flush() {
+        queue.sync {}
+    }
+
     private func writePayload(_ payload: String) {
         let fd = openLogFile(flags: O_WRONLY | O_CREAT | O_APPEND)
         guard fd >= 0 else { return }

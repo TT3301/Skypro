@@ -1,9 +1,9 @@
 // sd_hid_relay.m — Asynchronous HID relay queue, closed-loop drag convergence, and watchdog
 
 #import "sd_hid_relay.h"
+#import "sd_cursor_step.h"
 #import "sd_event_tap.h"
 #import "sd_hid_keymap.h"
-#import "sd_human_mouse.h"
 #import "sd_state.h"
 #import "sd_vhid_client.h"
 #import "sd_vhid_proto.h"
@@ -41,9 +41,6 @@ static uint8_t  gRelayKeys6[6]        = {0};
 static double   gLastRelayClickX      = -1e9;
 static double   gLastRelayClickY      = -1e9;
 static uint64_t gLastRelayMouseUsec     = 0;
-static uint64_t gLastRelayMoveUsec      = 0;
-static uint64_t gLastRelayMouseDownUsec = 0;
-static uint64_t gLastRelayMouseUpUsec   = 0;
 static uint64_t gLastRelayScrollUsec    = 0;
 static uint64_t gLastRelayKbdUsec       = 0;
 static uint64_t gLastRelayClickUsec     = 0;
@@ -57,54 +54,6 @@ _Atomic int      gAbortConverge        = 0;
 
 _Atomic int64_t  gCarryF42             = 0;
 _Atomic uint64_t gCarryF42ExpireUsec   = 0;
-
-// Lock-free genuine (f41==0 && f87!=0) cursor tracker + synthetic warp epoch.
-// macOS WindowServer updates the global cursor position BEFORE kCGHIDEventTap runs on
-// CGEventPost, so humanized trajectory uses this uncorrupted position as its true start
-// and restores mid-flight if another synthetic event (e.g. LeftMouseUp) arrives early.
-static _Atomic uint64_t gTrackedRealCursorPacked = 0;
-static _Atomic int      gTrackedRealCursorValid  = 0;
-static _Atomic uint64_t gSynthWarpEpoch          = 0;
-
-static inline double clampCoordD(double v) {
-    if (v >  1000000.0) return  1000000.0;
-    if (v < -1000000.0) return -1000000.0;
-    return v;
-}
-
-static inline uint64_t packCursorPoint(CGPoint pt) {
-    int32_t ix = (int32_t)llround(clampCoordD(pt.x) * 16.0);
-    int32_t iy = (int32_t)llround(clampCoordD(pt.y) * 16.0);
-    return (((uint64_t)(uint32_t)ix) << 32) | (uint64_t)(uint32_t)iy;
-}
-
-static inline CGPoint unpackCursorPoint(uint64_t packed) {
-    int32_t ix = (int32_t)(uint32_t)(packed >> 32);
-    int32_t iy = (int32_t)(uint32_t)(packed & 0xFFFFFFFFULL);
-    return CGPointMake((double)ix / 16.0, (double)iy / 16.0);
-}
-
-void sdRelayRecordRealCursor(CGPoint pt) {
-    if (!isfinite(pt.x) || !isfinite(pt.y)) return;
-    atomic_store_explicit(&gTrackedRealCursorPacked, packCursorPoint(pt), memory_order_release);
-    atomic_store_explicit(&gTrackedRealCursorValid, 1, memory_order_release);
-}
-
-static CGPoint sdReadCursorPos(void);
-
-void sdRelaySeedRealCursorFromOS(void) {
-    sdRelayRecordRealCursor(sdReadCursorPos());
-}
-
-void sdRelayNotifySyntheticMouseWarp(void) {
-    atomic_fetch_add_explicit(&gSynthWarpEpoch, 1, memory_order_acq_rel);
-}
-
-static BOOL sdReadTrackedRealCursor(CGPoint *outPt) {
-    if (!atomic_load_explicit(&gTrackedRealCursorValid, memory_order_acquire)) return NO;
-    *outPt = unpackCursorPoint(atomic_load_explicit(&gTrackedRealCursorPacked, memory_order_acquire));
-    return YES;
-}
 
 int8_t sdClampInt8(double v, int maxAbs) {
     if (v > (double)maxAbs) return (int8_t)maxAbs;
@@ -327,48 +276,46 @@ static int vhidPostKeyboard(uint8_t modifiers, const uint8_t keys6[6]) {
     return sdVHIDRelayRequest(&req);
 }
 
-static BOOL relayItemAborted(const SDRelayItem *it) {
+static BOOL relayEpochAborted(uint64_t epoch) {
     return atomic_load_explicit(&gAbortConverge, memory_order_acquire) != 0 ||
-           !relayEpochIsCurrent(it->generation);
+           !relayEpochIsCurrent(epoch);
 }
 
-// Closed-loop adaptive virtual HID cursor convergence (used during drags and humanized tail)
-static int vhidConvergeCursorEx(double tx, double ty, uint32_t buttons,
-                                uint64_t maxBudgetUsec, uint64_t epoch,
-                                uint64_t *seenWarpEpoch) {
+static BOOL relayItemAborted(const SDRelayItem *it) {
+    return relayEpochAborted(it->generation);
+}
+
+static void refreshCarryF42IfActive(void) {
+    int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
+    if (carry != 0) {
+        uint64_t now = sdNowUsec();
+        uint64_t exp = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
+        if (now < exp) {
+            atomic_store_explicit(&gCarryF42ExpireUsec, now + SD_CARRY_F42_TTL_USEC, memory_order_release);
+        }
+    }
+}
+
+// Re-arm carry TTL specifically before anti-stick watchdog auto-release reports so the
+// watchdog's cleanup event travels with the AI's f42 tag instead of looking like human input.
+static void rearmCarryF42ForWatchdog(void) {
+    if (atomic_load_explicit(&gCarryF42, memory_order_acquire) != 0) {
+        atomic_store_explicit(&gCarryF42ExpireUsec,
+                              sdNowUsec() + SD_CARRY_F42_WATCHDOG_TTL_USEC,
+                              memory_order_release);
+    }
+}
+
+// Closed-loop cursor positioning via genuine Kernel Virtual HID relative deltas.
+static int vhidConvergeCursor(double tx, double ty, uint32_t buttons,
+                              uint64_t maxBudgetUsec, uint64_t epoch) {
     uint64_t startUsec = sdNowUsec();
     int stallCount = 0;
-    for (int step = 0; step < 18; step++) {
-        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-            !relayEpochIsCurrent(epoch)) return 0;
+    for (int step = 0; step < 40; step++) {
+        if (relayEpochAborted(epoch)) return 0;
         if (sdNowUsec() - startUsec >= maxBudgetUsec) break;
 
-        if (seenWarpEpoch != NULL) {
-            uint64_t curWarp = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-            if (curWarp != *seenWarpEpoch) {
-                *seenWarpEpoch = curWarp;
-                CGPoint hold;
-                if (sdReadTrackedRealCursor(&hold)) {
-                    CGWarpMouseCursorPosition(hold);
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    usleep(300);
-                }
-            }
-        }
-
         CGPoint cur = sdReadCursorPos();
-        if (seenWarpEpoch != NULL) {
-            uint64_t postWarp = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-            if (postWarp != *seenWarpEpoch) {
-                *seenWarpEpoch = postWarp;
-                CGPoint hold;
-                if (sdReadTrackedRealCursor(&hold)) {
-                    CGWarpMouseCursorPosition(hold);
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    cur = hold;
-                }
-            }
-        }
         double ex = tx - cur.x;
         double ey = ty - cur.y;
         if (fabs(ex) <= 1.5 && fabs(ey) <= 1.5) return 0;
@@ -393,27 +340,14 @@ static int vhidConvergeCursorEx(double tx, double ty, uint32_t buttons,
         if (dx == 0 && fabs(ex) > 1.2) dx = (ex > 0) ? 1 : -1;
         if (dy == 0 && fabs(ey) > 1.2) dy = (ey > 0) ? 1 : -1;
 
-        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-            !relayEpochIsCurrent(epoch)) return 0;
+        if (relayEpochAborted(epoch)) return 0;
+        refreshCarryF42IfActive();
         if (vhidPostPointing(buttons, dx, dy, 0, 0) != 0) return -1;
 
         uint64_t t0 = sdNowUsec();
         BOOL moved = NO;
         while (sdNowUsec() - t0 < 8000ULL) {
-            if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-                !relayEpochIsCurrent(epoch)) return 0;
-            if (seenWarpEpoch != NULL) {
-                uint64_t w = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-                if (w != *seenWarpEpoch) {
-                    *seenWarpEpoch = w;
-                    CGPoint hold;
-                    if (sdReadTrackedRealCursor(&hold)) {
-                        CGWarpMouseCursorPosition(hold);
-                        CGAssociateMouseAndMouseCursorPosition(true);
-                    }
-                    break;
-                }
-            }
+            if (relayEpochAborted(epoch)) return 0;
             usleep(250);
             CGPoint np = sdReadCursorPos();
             if (fabs(np.x - cur.x) > 0.25 || fabs(np.y - cur.y) > 0.25) {
@@ -422,17 +356,12 @@ static int vhidConvergeCursorEx(double tx, double ty, uint32_t buttons,
             }
         }
         if (!moved) {
-            if (++stallCount >= 2) break;
+            if (++stallCount >= 3) break;
         } else {
             stallCount = 0;
         }
     }
     return 0;
-}
-
-static int vhidConvergeCursor(double tx, double ty, uint32_t buttons,
-                              uint64_t maxBudgetUsec, uint64_t epoch) {
-    return vhidConvergeCursorEx(tx, ty, buttons, maxBudgetUsec, epoch, NULL);
 }
 
 static void sdClearLocalEventSuppression(void) {
@@ -445,8 +374,38 @@ static void sdClearLocalEventSuppression(void) {
         kCGEventSuppressionStateRemoteMouseDrag);
 }
 
-static void sdWarpCursorInstant(double tx, double ty, BOOL resetClickChain) {
+static void recordWarpFallback(CGError wrc) {
+    unsigned long long c = atomic_fetch_add_explicit(&gWarpFallbackCount, 1, memory_order_relaxed) + 1;
+    if (c <= 5 || (c % 100) == 0) {
+        // Privacy-safe diagnostic: intentionally omits coordinates, window titles, and key content.
+        sdLog("vhid: cursor warp fallback #%llu (rc=%d) -> converging via pure VHID", c, (int)wrc);
+    }
+}
+
+static BOOL sdTryWarpCursorVerified(double tx, double ty, uint64_t epoch, CGError *outRc) {
+    CGError wrc = CGWarpMouseCursorPosition(CGPointMake(tx, ty));
+    CGAssociateMouseAndMouseCursorPosition(true);
+    if (outRc) *outRc = wrc;
+    if (wrc != kCGErrorSuccess) return NO;
+
+    CGPoint after = sdReadCursorPos();
+    if (hypot(after.x - tx, after.y - ty) <= 6.0) return YES;
+
+    // WindowServer may apply CGWarpMouseCursorPosition asynchronously or drain a
+    // preceding VHID micro-step; allow a brief settle poll (~3ms) before declaring fallback.
+    uint64_t t0 = sdNowUsec();
+    while (sdNowUsec() - t0 < 3000ULL) {
+        if (relayEpochAborted(epoch)) return YES;
+        usleep(300);
+        after = sdReadCursorPos();
+        if (hypot(after.x - tx, after.y - ty) <= 6.0) return YES;
+    }
+    return NO;
+}
+
+static void sdWarpCursorInstant(double tx, double ty, BOOL resetClickChain, uint64_t epoch) {
     if (resetClickChain) {
+        refreshCarryF42IfActive();
         uint64_t expire = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
         int64_t  carry  = atomic_load_explicit(&gCarryF42, memory_order_acquire);
         BOOL needMoveTunnel = (carry != 0 && sdNowUsec() < expire);
@@ -458,29 +417,85 @@ static void sdWarpCursorInstant(double tx, double ty, BOOL resetClickChain) {
         if (vhidPostPointing(0, nudgeX, 0, 0, 0) == 0) {
             uint64_t t0 = sdNowUsec();
             while (sdNowUsec() - t0 < 8000ULL) {
+                if (relayEpochAborted(epoch)) break;
                 usleep(250);
                 CGPoint np = sdReadCursorPos();
                 if (fabs(np.x - before.x) > 0.25 || fabs(np.y - before.y) > 0.25) break;
             }
-            if (needMoveTunnel) usleep(1200);
+            if (needMoveTunnel && !relayEpochAborted(epoch)) usleep(1200);
         }
         if (needMoveTunnel) {
             (void)sdEventTapSetMoveTunnelEnabled(NO);
         }
+        if (relayEpochAborted(epoch)) return;
     }
-    CGWarpMouseCursorPosition(CGPointMake(tx, ty));
-    CGAssociateMouseAndMouseCursorPosition(true);
-    sdRelayRecordRealCursor(CGPointMake(tx, ty));
+    CGError wrc = kCGErrorSuccess;
+    if (!sdTryWarpCursorVerified(tx, ty, epoch, &wrc)) {
+        if (relayEpochAborted(epoch)) return;
+        recordWarpFallback(wrc);
+        (void)vhidConvergeCursor(tx, ty, 0, 120000ULL, epoch);
+    }
 }
 
-static void refreshCarryF42IfActive(void) {
-    int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
-    if (carry != 0) {
-        uint64_t now = sdNowUsec();
-        uint64_t exp = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
-        if (now < exp) {
-            atomic_store_explicit(&gCarryF42ExpireUsec, now + 450000ULL, memory_order_release);
+// Move cursor to (tx, ty) AND emit a genuine Kernel Virtual HID kCGEventMouseMoved report
+// so hover/tracking areas and upstream AI listeners waiting on MouseMoved confirmation work reliably.
+static void sdRelayMoveCursor(double tx, double ty, uint64_t epoch) {
+    refreshCarryF42IfActive();
+    if (relayEpochAborted(epoch)) return;
+
+    CGPoint cur = sdReadCursorPos();
+    double dist = hypot(tx - cur.x, ty - cur.y);
+
+    if (dist > 1.5 && dist <= 24.0) {
+        (void)vhidConvergeCursor(tx, ty, 0, 22000ULL, epoch);
+        if (!relayEpochAborted(epoch)) {
+            CGPoint fin = sdReadCursorPos();
+            if (hypot(tx - fin.x, ty - fin.y) > 2.0) {
+                CGWarpMouseCursorPosition(CGPointMake(tx, ty));
+                CGAssociateMouseAndMouseCursorPosition(true);
+            }
         }
+        return;
+    }
+
+    CGRect bounds = CGRectZero;
+    CGDirectDisplayID disp = 0;
+    uint32_t dispCount = 0;
+    if (CGGetDisplaysWithPoint(CGPointMake(tx, ty), 1, &disp, &dispCount) == kCGErrorSuccess && dispCount > 0) {
+        bounds = CGDisplayBounds(disp);
+    }
+    int8_t stepX = 1, stepY = 0;
+    sdChooseMicroStepInBounds(tx, ty, cur.x, cur.y, bounds, &stepX, &stepY);
+
+    double preX = tx - (double)stepX;
+    double preY = ty - (double)stepY;
+    CGError wrc = kCGErrorSuccess;
+    if (sdTryWarpCursorVerified(preX, preY, epoch, &wrc)) {
+        if (relayEpochAborted(epoch)) return;
+        CGPoint afterWarp = sdReadCursorPos();
+        refreshCarryF42IfActive();
+        if (vhidPostPointing(0, stepX, stepY, 0, 0) == 0) {
+            uint64_t t0 = sdNowUsec();
+            while (sdNowUsec() - t0 < 6000ULL) {
+                if (relayEpochAborted(epoch)) return;
+                usleep(250);
+                CGPoint np = sdReadCursorPos();
+                if (fabs(np.x - afterWarp.x) > 0.2 || fabs(np.y - afterWarp.y) > 0.2) {
+                    break;
+                }
+            }
+            if (!relayEpochAborted(epoch)) {
+                CGPoint fin = sdReadCursorPos();
+                if (hypot(tx - fin.x, ty - fin.y) > 1.5) {
+                    CGWarpMouseCursorPosition(CGPointMake(tx, ty));
+                    CGAssociateMouseAndMouseCursorPosition(true);
+                }
+            }
+        }
+    } else {
+        if (relayEpochAborted(epoch)) return;
+        recordWarpFallback(wrc);
+        (void)vhidConvergeCursor(tx, ty, 0, 120000ULL, epoch);
     }
 }
 
@@ -498,197 +513,11 @@ static BOOL interruptibleSleepUsec(uint32_t totalUsec, uint64_t epoch) {
     }
 }
 
-// Sleep while defending the in-flight cursor against WindowServer pre-warps caused by
-// subsequent synthetic mouse events (e.g. LeftMouseUp arriving 30-40ms after LeftMouseDown).
-static BOOL interruptibleSleepHoldCursorUsec(uint32_t totalUsec,
-                                             uint64_t epoch,
-                                             uint64_t *seenWarpEpoch,
-                                             CGPoint fallbackPos) {
-    uint64_t t0 = sdNowUsec();
-    while (1) {
-        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-            !relayEpochIsCurrent(epoch)) {
-            return NO;
-        }
-        uint64_t curWarp = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-        if (curWarp != *seenWarpEpoch) {
-            *seenWarpEpoch = curWarp;
-            CGPoint hold = fallbackPos;
-            (void)sdReadTrackedRealCursor(&hold);
-            CGWarpMouseCursorPosition(hold);
-            CGAssociateMouseAndMouseCursorPosition(true);
-        }
-        uint64_t elapsed = sdNowUsec() - t0;
-        if (elapsed >= (uint64_t)totalUsec) return YES;
-        uint64_t rem = (uint64_t)totalUsec - elapsed;
-        usleep((useconds_t)(rem > 1000ULL ? 1000ULL : rem));
-    }
-}
-
-// Closed-loop humanized cursor motion emitted strictly via real Kernel Virtual HID reports
-// (cubic Bézier wrist arc + Flash-Hogan S-curve + correlated micro-jitter + natural overshoot).
-static void vhidMoveHumanized(double tx, double ty, uint64_t epoch) {
-    CGPoint start;
-    if (!sdReadTrackedRealCursor(&start)) {
-        start = sdReadCursorPos();
-    }
-    double totalDist = hypot(tx - start.x, ty - start.y);
-    if (!isfinite(totalDist)) return;
-
-    // Double-clicks / tiny <= 4px adjustments: preserve native speed & clickCount without delay,
-    // while still undoing WindowServer's pre-warp if a non-zero micro-move (> 1.5px) is requested.
-    if (totalDist <= 4.0) {
-        uint64_t smallEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-        if (totalDist > 1.5) {
-            CGPoint curNow = sdReadCursorPos();
-            if (hypot(curNow.x - start.x, curNow.y - start.y) > 1.0) {
-                CGWarpMouseCursorPosition(start);
-                CGAssociateMouseAndMouseCursorPosition(true);
-                usleep(300);
-            }
-            (void)vhidConvergeCursorEx(tx, ty, 0, 18000ULL, epoch, &smallEpoch);
-        }
-        CGPoint fin = sdReadCursorPos();
-        if (atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire) == smallEpoch &&
-            hypot(tx - fin.x, ty - fin.y) <= 4.0) {
-            sdRelayRecordRealCursor(fin);
-        }
-        return;
-    }
-
-    // Undo WindowServer's pre-tap synthetic cursor jump back to true pre-synthetic `start`
-    // (CGWarpMouseCursorPosition emits zero CGEvent, so apps only see genuine VHID motion).
-    uint64_t seenWarpEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-    sdRelayRecordRealCursor(start);
-    CGPoint curNow = sdReadCursorPos();
-    if (hypot(curNow.x - start.x, curNow.y - start.y) > 2.0) {
-        CGWarpMouseCursorPosition(start);
-        CGAssociateMouseAndMouseCursorPosition(true);
-        usleep(500);
-    }
-
-    SDHumanPath path;
-    sdHumanMouseBuildPath(start.x, start.y, tx, ty, &path);
-
-    CGPoint lastGood = start;
-    for (int i = 0; i < path.count; i++) {
-        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-            !relayEpochIsCurrent(epoch)) {
-            return;
-        }
-        refreshCarryF42IfActive();
-
-        uint64_t preEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-        if (preEpoch != seenWarpEpoch) {
-            seenWarpEpoch = preEpoch;
-            CGPoint hold = lastGood;
-            (void)sdReadTrackedRealCursor(&hold);
-            CGWarpMouseCursorPosition(hold);
-            CGAssociateMouseAndMouseCursorPosition(true);
-            usleep(300);
-        }
-
-        CGPoint cur = sdReadCursorPos();
-        uint64_t postEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-        if (postEpoch != seenWarpEpoch) {
-            seenWarpEpoch = postEpoch;
-            CGPoint hold = lastGood;
-            (void)sdReadTrackedRealCursor(&hold);
-            CGWarpMouseCursorPosition(hold);
-            CGAssociateMouseAndMouseCursorPosition(true);
-            cur = hold;
-        } else {
-            lastGood = cur;
-        }
-
-        double ex = path.pts[i].x - cur.x;
-        double ey = path.pts[i].y - cur.y;
-        double err = hypot(ex, ey);
-
-        if (err > 0.85) {
-            // Critically damped gain curve tuned for macOS nonlinear pointer acceleration:
-            // stays in the linear low-count region near the target so closed-loop never ping-pongs.
-            double gain;
-            int maxStep;
-            if (err > 120.0) {
-                gain = 0.24; maxStep = 28;
-            } else if (err > 45.0) {
-                gain = 0.30; maxStep = 15;
-            } else if (err > 15.0) {
-                gain = 0.38; maxStep = 7;
-            } else if (err > 5.0) {
-                gain = 0.52; maxStep = 4;
-            } else {
-                gain = 0.75; maxStep = 2;
-            }
-            int8_t dx = sdClampInt8(ex * gain, maxStep);
-            int8_t dy = sdClampInt8(ey * gain, maxStep);
-            if (dx == 0 && fabs(ex) > 0.9) dx = (ex > 0) ? 1 : -1;
-            if (dy == 0 && fabs(ey) > 0.9) dy = (ey > 0) ? 1 : -1;
-
-            if (vhidPostPointing(0, dx, dy, 0, 0) != 0) {
-                break;
-            }
-        }
-
-        if (path.pts[i].delayUsec > 0) {
-            if (!interruptibleSleepHoldCursorUsec(path.pts[i].delayUsec, epoch, &seenWarpEpoch, lastGood)) {
-                return;
-            }
-        }
-    }
-
-    if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
-        !relayEpochIsCurrent(epoch)) {
-        return;
-    }
-
-    // Restore if a synthetic warp occurred right at the tail before smooth final convergence
-    uint64_t tailEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-    if (tailEpoch != seenWarpEpoch) {
-        seenWarpEpoch = tailEpoch;
-        CGPoint hold = lastGood;
-        (void)sdReadTrackedRealCursor(&hold);
-        CGWarpMouseCursorPosition(hold);
-        CGAssociateMouseAndMouseCursorPosition(true);
-        usleep(300);
-    }
-
-    // Final closed-loop HID convergence onto exact requested target (<= 1.5 px precision)
-    refreshCarryF42IfActive();
-    (void)vhidConvergeCursorEx(tx, ty, 0, 60000ULL, epoch, &seenWarpEpoch);
-
-    // Edge/multi-monitor stall safety net: never miss a target near screen corner
-    if (!atomic_load_explicit(&gAbortConverge, memory_order_acquire) &&
-        relayEpochIsCurrent(epoch)) {
-        CGPoint fin = sdReadCursorPos();
-        uint64_t finEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-        if (finEpoch != seenWarpEpoch) {
-            if (!sdReadTrackedRealCursor(&fin)) {
-                fin = lastGood;
-            }
-        }
-        if (hypot(tx - fin.x, ty - fin.y) > 4.0) {
-            // Drain any in-flight DriverKit delta (~8ms) before fallback warp so LeftDown never drags
-            (void)interruptibleSleepUsec(8000U, epoch);
-            if (!atomic_load_explicit(&gAbortConverge, memory_order_acquire) &&
-                relayEpochIsCurrent(epoch)) {
-                sdWarpCursorInstant(tx, ty, NO);
-            }
-        } else if (finEpoch == seenWarpEpoch) {
-            sdRelayRecordRealCursor(fin);
-        }
-    }
-}
-
 static void processRelayItem(const SDRelayItem *it) {
     if (it->kind == SDRelayResetAll) {
         if (!relayEpochIsCurrent(it->generation)) return;
         gRelayButtonsMask       = 0;
-        gLastRelayMouseDownUsec = 0;
-        gLastRelayMouseUpUsec   = 0;
         gLastRelayScrollUsec    = 0;
-        gLastRelayMoveUsec      = 0;
         atomic_store(&gActiveVHIDButtons, 0);
         gRelayExplicitModMask = 0;
         gRelayModMask         = 0;
@@ -715,6 +544,16 @@ static void processRelayItem(const SDRelayItem *it) {
 
     if (relayItemAborted(it)) return;
 
+    // When an upstream AI agent uses an f42 tag tunnel, ensure Skypro's AnnotatedSession tap
+    // is already seated at the true tail BEFORE the VHID kernel report is emitted so the agent's
+    // fresh per-action tap observes f42 before Skypro strips it.
+    if (atomic_load_explicit(&gCarryF42, memory_order_acquire) != 0 &&
+        sdNowUsec() < atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire)) {
+        BOOL urgent = (it->kind == SDRelayMouseDown || it->kind == SDRelayKeyDown);
+        sdEventTapEnsureOrderBeforeRelay(urgent);
+        if (relayItemAborted(it)) return;
+    }
+
     int isKbd = (it->kind == SDRelayKeyDown || it->kind == SDRelayKeyUp || it->kind == SDRelayFlags);
     if (isKbd) {
         BOOL hadHeld = (gRelayModMask != 0 || keys6HasAny(gRelayKeys6));
@@ -723,6 +562,7 @@ static void processRelayItem(const SDRelayItem *it) {
         atomic_store(&gActiveVHIDKbdHeld, nowHeld ? 1 : 0);
         gLastRelayKbdUsec = sdNowUsec();
         if (!relayItemAborted(it)) {
+            refreshCarryF42IfActive();
             if (vhidPostKeyboard(gRelayModMask, gRelayKeys6) == 0) {
                 atomic_fetch_add(&gMode2ARelayCount, 1);
             } else if (hadHeld && !nowHeld) {
@@ -733,69 +573,29 @@ static void processRelayItem(const SDRelayItem *it) {
     }
 
     gLastRelayMouseUsec = sdNowUsec();
-    BOOL humanize = (atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0);
 
     if (it->kind == SDRelayMouseMove) {
         if (gRelayButtonsMask != 0) {
             if (vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 45000ULL, it->generation) == 0 &&
                 !relayItemAborted(it)) {
                 atomic_fetch_add(&gMode2ARelayCount, 1);
+                atomic_fetch_add(&gVHIDMouseMoveCount, 1);
             }
             if (relayItemAborted(it)) return;
-        } else if (humanize) {
-            uint64_t nowMove = sdNowUsec();
-            CGPoint cur;
-            if (!sdReadTrackedRealCursor(&cur)) cur = sdReadCursorPos();
-            double moveDist = hypot(it->x - cur.x, it->y - cur.y);
-            BOOL rapidSmallStream = (gLastRelayMoveUsec != 0 &&
-                                     nowMove >= gLastRelayMoveUsec &&
-                                     (nowMove - gLastRelayMoveUsec) < 32000ULL &&
-                                     moveDist < 35.0);
-            if (rapidSmallStream) {
-                uint64_t streamEpoch = atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire);
-                CGPoint curNow = sdReadCursorPos();
-                if (moveDist > 1.0 && hypot(curNow.x - cur.x, curNow.y - cur.y) > 1.0) {
-                    CGWarpMouseCursorPosition(cur);
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    usleep(300);
-                }
-                (void)vhidConvergeCursorEx(it->x, it->y, 0, 18000ULL, it->generation, &streamEpoch);
-                CGPoint fin = sdReadCursorPos();
-                if (atomic_load_explicit(&gSynthWarpEpoch, memory_order_acquire) == streamEpoch &&
-                    hypot(it->x - fin.x, it->y - fin.y) <= 4.0) {
-                    sdRelayRecordRealCursor(fin);
-                }
-            } else {
-                vhidMoveHumanized(it->x, it->y, it->generation);
-            }
-            gLastRelayMoveUsec = sdNowUsec();
-            if (relayItemAborted(it)) return;
-            atomic_fetch_add(&gMode2ARelayCount, 1);
         } else {
-            sdWarpCursorInstant(it->x, it->y, NO);
-            gLastRelayMoveUsec = sdNowUsec();
+            sdRelayMoveCursor(it->x, it->y, it->generation);
             if (relayItemAborted(it)) return;
             atomic_fetch_add(&gMode2ARelayCount, 1);
+            atomic_fetch_add(&gVHIDMouseMoveCount, 1);
         }
     } else if (it->kind == SDRelayMouseDown) {
         uint64_t nowClick = sdNowUsec();
         if (gRelayButtonsMask == 0) {
-            if (humanize) {
-                // Ensure a clean USB HID release gap before rapid follow-up clicks (e.g. double-click)
-                if (gLastRelayMouseUpUsec != 0 && nowClick >= gLastRelayMouseUpUsec &&
-                    (nowClick - gLastRelayMouseUpUsec) < 22000ULL) {
-                    uint32_t gap = 22000U - (uint32_t)(nowClick - gLastRelayMouseUpUsec);
-                    (void)interruptibleSleepUsec(gap, it->generation);
-                }
-                if (relayItemAborted(it)) return;
-                vhidMoveHumanized(it->x, it->y, it->generation);
-            } else {
-                BOOL movedTarget = (gLastRelayClickX > -1e8) &&
-                                   (hypot(it->x - gLastRelayClickX, it->y - gLastRelayClickY) > 4.0) &&
-                                   (gLastRelayClickUsec != 0 && nowClick >= gLastRelayClickUsec &&
-                                    (nowClick - gLastRelayClickUsec) < 600000ULL);
-                sdWarpCursorInstant(it->x, it->y, movedTarget);
-            }
+            BOOL movedTarget = (gLastRelayClickX > -1e8) &&
+                               (hypot(it->x - gLastRelayClickX, it->y - gLastRelayClickY) > 4.0) &&
+                               (gLastRelayClickUsec != 0 && nowClick >= gLastRelayClickUsec &&
+                                (nowClick - gLastRelayClickUsec) < 600000ULL);
+            sdWarpCursorInstant(it->x, it->y, movedTarget, it->generation);
         } else {
             (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 25000ULL, it->generation);
         }
@@ -804,7 +604,6 @@ static void processRelayItem(const SDRelayItem *it) {
         gLastRelayClickX        = it->x;
         gLastRelayClickY        = it->y;
         gLastRelayClickUsec     = sdNowUsec();
-        gLastRelayMouseDownUsec = gLastRelayClickUsec;
         gLastRelayMouseUsec     = gLastRelayClickUsec;
         gRelayButtonsMask      |= (uint32_t)it->buttonBit;
         atomic_store(&gActiveVHIDButtons, gRelayButtonsMask);
@@ -819,17 +618,8 @@ static void processRelayItem(const SDRelayItem *it) {
                 (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 20000ULL, it->generation);
             }
         }
-        if (humanize && gLastRelayMouseDownUsec != 0 && !relayItemAborted(it)) {
-            uint64_t nowUp = sdNowUsec();
-            uint32_t minDwell = sdHumanMouseClickDwellUsec();
-            if (nowUp >= gLastRelayMouseDownUsec && (nowUp - gLastRelayMouseDownUsec) < (uint64_t)minDwell) {
-                uint32_t rem = minDwell - (uint32_t)(nowUp - gLastRelayMouseDownUsec);
-                (void)interruptibleSleepUsec(rem, it->generation);
-            }
-        }
         if (relayItemAborted(it)) return;
         refreshCarryF42IfActive();
-        gLastRelayMouseDownUsec = 0;
         uint32_t prevBtns = gRelayButtonsMask;
         gRelayButtonsMask &= ~(uint32_t)it->buttonBit;
         atomic_store(&gActiveVHIDButtons, gRelayButtonsMask);
@@ -838,18 +628,9 @@ static void processRelayItem(const SDRelayItem *it) {
         } else if (prevBtns != 0 && gRelayButtonsMask == 0) {
             gRelayNeedsRecoveryReset = YES;
         }
-        gLastRelayMouseUpUsec = sdNowUsec();
     } else if (it->kind == SDRelayScroll) {
         if (gRelayButtonsMask == 0) {
-            if (humanize) {
-                CGPoint cur;
-                if (!sdReadTrackedRealCursor(&cur)) cur = sdReadCursorPos();
-                if (hypot(it->x - cur.x, it->y - cur.y) > 20.0) {
-                    vhidMoveHumanized(it->x, it->y, it->generation);
-                }
-            } else {
-                sdWarpCursorInstant(it->x, it->y, NO);
-            }
+            sdWarpCursorInstant(it->x, it->y, NO, it->generation);
         }
         if (relayItemAborted(it)) return;
         // Space back-to-back queued wheel reports by >= 14ms so macOS IOHID never coalesces
@@ -872,7 +653,6 @@ static void *hidRelayThread(void *arg) {
     (void)arg;
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     sdClearLocalEventSuppression();
-    sdRelaySeedRealCursorFromOS();
 
     while (1) {
         SDRelayItem it;
@@ -937,6 +717,7 @@ static void *hidRelayThread(void *arg) {
                       gRelayButtonsMask);
                 gRelayButtonsMask = 0;
                 atomic_store(&gActiveVHIDButtons, 0);
+                rearmCarryF42ForWatchdog();
                 if (vhidPostPointing(0, 0, 0, 0, 0) != 0) {
                     gRelayNeedsRecoveryReset = YES;
                 }
@@ -965,6 +746,7 @@ static void *hidRelayThread(void *arg) {
                     memset(gQueuedKeys6, 0, sizeof(gQueuedKeys6));
                 }
                 pthread_mutex_unlock(&gRelayLock);
+                rearmCarryF42ForWatchdog();
                 if (vhidPostKeyboard(0, gRelayKeys6) != 0) {
                     gRelayNeedsRecoveryReset = YES;
                 }

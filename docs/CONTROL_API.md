@@ -24,7 +24,6 @@ All requests and responses are single-line JSON objects delimited by `\n`.
 |---|---|---|
 | `status` | — | Return PID, active randomized socket path, `prerequisitesReady`, mirror status, active input mode (`off` \| `vhid`), tap state, Kernel VHID bridge/driver health, and event counters. |
 | `mode` | `mode`: `"off"` \| `"vhid"` | Enable or disable Kernel Virtual HID input protection (refused if `prerequisitesReady != 1`). |
-| `humanize` | `enabled`: `true` \| `false` *(optional)* | Enable or disable experimental humanized cursor motion (off by default; Bézier arc, AR(1) micro-jitter, natural overshoot & click dwell; refused if `prerequisitesReady != 1`). |
 | `mirror` | `enabled`: `true` \| `false` *(optional)* | Enable or disable behind-window mirroring (refused if `prerequisitesReady != 1`). |
 | `vhid_status` | — | Actively probe `SkyproHIDBridge` and return the updated `status` payload. |
 | `inspect_windows` | — | List up to 30 visible standard/panel windows with `CGWindow` and `SkyLight` sharing states and protection status. |

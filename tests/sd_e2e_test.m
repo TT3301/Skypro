@@ -701,7 +701,7 @@ int sdRunE2ETestSuite(pid_t targetPid, const char *logOutPath) {
             CGEventRef dn = CGEventCreateMouseEvent(s, kCGEventLeftMouseDown, ptPad1, kCGMouseButtonLeft);
             e2eApplyTag(dn, SDE2ETagSetField); e2ePost(dn, SDE2EPostHID, targetPid); if (dn) CFRelease(dn);
             if (s) CFRelease(s);
-            // Wait 2.2s for watchdog (1.5s threshold + optional humanized move travel)
+            // Allow scheduling headroom beyond the 1.5s watchdog threshold.
             usleep(2200000);
             BOOL stuckAfterWatchdog = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
             printf("E2E_SAFETY orphanWatchdogStuck=%d\n", stuckAfterWatchdog ? 1 : 0);

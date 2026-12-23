@@ -2,7 +2,6 @@
 
 #import "sd_control_socket.h"
 #import "sd_event_tap.h"
-#import "sd_hid_relay.h"
 #import "sd_mirror.h"
 #import "sd_skylight.h"
 #import "sd_state.h"
@@ -151,10 +150,11 @@ static NSDictionary *sdBuildStatusDict(void) {
         @"tapReady": @(atomic_load(&gTapReady)),
         @"tapLevel": (tapLevel == 4 ? @"vhid-rt" : (tapLevel == 3 ? @"annotated-rt" : (tapLevel == 1 ? @"session-rt" : @"none"))),
         @"mode": [NSString stringWithUTF8String:sdInputModeKey(mode)],
-        @"humanizeMouse": @(atomic_load(&gHumanizeMouse)),
         @"scope": @"global",
         @"counts": @{
             @"vhidRelay": @(atomic_load(&gMode2ARelayCount)),
+            @"vhidMouseMove": @(atomic_load(&gVHIDMouseMoveCount)),
+            @"warpFallback": @(atomic_load(&gWarpFallbackCount)),
             @"unicodePassthrough": @(atomic_load(&gDroppedUnicode)),
             @"passthroughNorm": @(atomic_load(&gPassthroughNormCount)),
             @"exitAssertFix": @(atomic_load(&gExitFixCount)),
@@ -266,29 +266,6 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
             return @{@"ok": @NO, @"error": @"invalid mode (use off|vhid)"};
         }
         return @{@"ok": @YES, @"mode": [NSString stringWithUTF8String:sdInputModeKey(atomic_load(&gInputMode))]};
-    }
-    if ([cmd isEqualToString:@"humanize"]) {
-        id enabledObj = req[@"enabled"];
-        if (enabledObj != nil) {
-            if (![enabledObj isKindOfClass:[NSNumber class]]) {
-                return @{@"ok": @NO, @"error": @"invalid enabled (expected boolean)"};
-            }
-            int on = [(NSNumber *)enabledObj boolValue] ? 1 : 0;
-            if (on && (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady))) {
-                return @{@"ok": @NO, @"error": @"prerequisites not ready (Screen Recording, Accessibility, and Kernel Virtual HID required)"};
-            }
-            if (on) {
-                sdRelaySeedRealCursorFromOS();
-            }
-            int prev = atomic_exchange(&gHumanizeMouse, on);
-            if (prev != on && !on && atomic_load(&gInputMode) == SDInputModeOff) {
-                sdRelayEnqueueResetAll();
-            }
-            sdSyncTapEnableForMode(atomic_load(&gInputMode));
-            sdSavePrefs();
-            sdLog("socket: humanizeMouse=%d", on);
-        }
-        return @{@"ok": @YES, @"humanizeMouse": @(atomic_load(&gHumanizeMouse))};
     }
     if ([cmd isEqualToString:@"screenshot"]) {
         id pathObj = req[@"path"];

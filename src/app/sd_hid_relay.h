@@ -39,6 +39,8 @@ extern _Atomic uint64_t gLastVHIDKbdUsec;
 extern _Atomic int      gAbortConverge;
 
 // f42 tag tunnel (allows upstream Session monitors to see f42 before AnnotatedSession strips it)
+#define SD_CARRY_F42_TTL_USEC          1500000ULL
+#define SD_CARRY_F42_WATCHDOG_TTL_USEC  450000ULL
 extern _Atomic int64_t  gCarryF42;
 extern _Atomic uint64_t gCarryF42ExpireUsec;
 
@@ -49,11 +51,6 @@ void sdRelayEnqueueResetAll(void);
 
 // Thread-safe predicted modifier check (avoids race with hidRelayThread's lagging state)
 int  sdRelayIsNoopFlagsChanged(uint8_t newMod);
-
-// Lock-free real cursor tracker & synthetic pre-warp counter (for experimental humanized cursor)
-void sdRelayRecordRealCursor(CGPoint pt);
-void sdRelaySeedRealCursorFromOS(void);
-void sdRelayNotifySyntheticMouseWarp(void);
 
 void sdRelayStartThread(void);
 

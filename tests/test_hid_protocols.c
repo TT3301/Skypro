@@ -7,8 +7,10 @@
 //   4) Bridge socket/endpoint are 0600 and --allow-uid rejects peers with a different uid
 //   5) Input-method sender path filter (macOS standard Input Methods directories)
 
+#include "sd_cursor_step.h"
 #include "sd_hid_keymap.h"
 #include "sd_input_filter.h"
+#include "sd_tap_order.h"
 #include "sd_vhid_proto.h"
 
 #include <assert.h>
@@ -617,6 +619,150 @@ static void test_input_method_filter(void) {
     printf("[PASS] Test 5: Input-method path filter\n");
 }
 
+// ---------------- Test 6: Display-Safe Micro-Step Selector ----------------
+static void test_cursor_micro_step(void) {
+    CGRect mainDisp = CGRectMake(0, 0, 1440, 900);
+    int8_t sx = 0, sy = 0;
+
+    // Interior horizontal move: approach from left -> stepX = +1, preX inside bounds
+    sdChooseMicroStepInBounds(500, 400, 100, 400, mainDisp, &sx, &sy);
+    assert(sx == 1 && sy == 0);
+    assert(500 - sx >= 0 && 500 - sx < 1440);
+
+    // Interior vertical move: approach from bottom -> stepY = -1
+    sdChooseMicroStepInBounds(500, 200, 500, 700, mainDisp, &sx, &sy);
+    assert(sx == 0 && sy == -1);
+
+    // All 4 display corners (in-place probe and incoming moves): pre-position stays strictly inside bounds
+    double corners[4][2] = { {0, 0}, {1439, 0}, {0, 899}, {1439, 899} };
+    for (int i = 0; i < 4; i++) {
+        double tx = corners[i][0], ty = corners[i][1];
+        sdChooseMicroStepInBounds(tx, ty, tx, ty, mainDisp, &sx, &sy);
+        assert((sx != 0) ^ (sy != 0));
+        double px = tx - (double)sx, py = ty - (double)sy;
+        assert(px >= mainDisp.origin.x && px < mainDisp.origin.x + mainDisp.size.width);
+        assert(py >= mainDisp.origin.y && py < mainDisp.origin.y + mainDisp.size.height);
+    }
+
+    // Negative multi-monitor left edge (-1920, 0)
+    CGRect leftDisp = CGRectMake(-1920, 0, 1920, 1080);
+    sdChooseMicroStepInBounds(-1920, 0, -1920, 0, leftDisp, &sx, &sy);
+    assert(sx == -1 && sy == 0);
+    assert(-1920 - sx == -1919);
+
+    printf("[PASS] Test 6: Display-safe VHID MouseMoved micro-step selector\n");
+}
+
+// ---------------- Test 7: Tap-Ordering Audit (Newest-First CGGetEventTapList) ----------------
+static void test_tap_order_audit(void) {
+    const pid_t myPid = 70867;
+    const pid_t otherPid = 2093;
+    const CGEventMask mouseMask = CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDown);
+    const CGEventMask kbdMask   = CGEventMaskBit(kCGEventKeyDown);
+
+    // Foreign enabled tap at index 0 (newer than ours at index 1) with overlapping mask -> reseat!
+    CGEventTapInformation newerForeign[2];
+    memset(newerForeign, 0, sizeof(newerForeign));
+    newerForeign[0].tapPoint = kCGAnnotatedSessionEventTap;
+    newerForeign[0].tappingProcess = otherPid;
+    newerForeign[0].enabled = true;
+    newerForeign[0].eventsOfInterest = mouseMask;
+    newerForeign[1].tapPoint = kCGAnnotatedSessionEventTap;
+    newerForeign[1].tappingProcess = myPid;
+    newerForeign[1].enabled = true;
+    newerForeign[1].eventsOfInterest = mouseMask | kbdMask;
+    assert(sdTapListHasNewerForeignTap(newerForeign, 2, myPid, kCGAnnotatedSessionEventTap, mouseMask | kbdMask) == 1);
+
+    // Disabled or non-overlapping or process-targeted foreign tap -> NO reseat
+    newerForeign[0].enabled = false;
+    assert(sdTapListHasNewerForeignTap(newerForeign, 2, myPid, kCGAnnotatedSessionEventTap, mouseMask | kbdMask) == 0);
+    newerForeign[0].enabled = true;
+    newerForeign[0].eventsOfInterest = CGEventMaskBit(kCGEventScrollWheel);
+    assert(sdTapListHasNewerForeignTap(newerForeign, 2, myPid, kCGAnnotatedSessionEventTap, mouseMask | kbdMask) == 0);
+    newerForeign[0].eventsOfInterest = mouseMask;
+    newerForeign[0].processBeingTapped = otherPid;
+    assert(sdTapListHasNewerForeignTap(newerForeign, 2, myPid, kCGAnnotatedSessionEventTap, mouseMask | kbdMask) == 0);
+
+    // Ours is already newest (index 0), foreign is older (index 1) -> NO reseat!
+    CGEventTapInformation oursNewest[2];
+    memset(oursNewest, 0, sizeof(oursNewest));
+    oursNewest[0].tapPoint = kCGAnnotatedSessionEventTap;
+    oursNewest[0].tappingProcess = myPid;
+    oursNewest[0].enabled = true;
+    oursNewest[0].eventsOfInterest = mouseMask;
+    oursNewest[1].tapPoint = kCGAnnotatedSessionEventTap;
+    oursNewest[1].tappingProcess = otherPid;
+    oursNewest[1].enabled = true;
+    oursNewest[1].eventsOfInterest = mouseMask;
+    assert(sdTapListHasNewerForeignTap(oursNewest, 2, myPid, kCGAnnotatedSessionEventTap, mouseMask) == 0);
+
+    // Disabled retiring own tap at index 0 should be skipped (active own tap at index 2 is older than foreign at index 1)
+    CGEventTapInformation retiringOwn[3];
+    memset(retiringOwn, 0, sizeof(retiringOwn));
+    retiringOwn[0].tapPoint = kCGAnnotatedSessionEventTap;
+    retiringOwn[0].tappingProcess = myPid;
+    retiringOwn[0].enabled = false;
+    retiringOwn[0].eventsOfInterest = mouseMask;
+    retiringOwn[1].tapPoint = kCGAnnotatedSessionEventTap;
+    retiringOwn[1].tappingProcess = otherPid;
+    retiringOwn[1].enabled = true;
+    retiringOwn[1].eventsOfInterest = mouseMask;
+    retiringOwn[2].tapPoint = kCGAnnotatedSessionEventTap;
+    retiringOwn[2].tappingProcess = myPid;
+    retiringOwn[2].enabled = true;
+    retiringOwn[2].eventsOfInterest = mouseMask;
+    assert(sdTapListHasNewerForeignTap(retiringOwn, 3, myPid, kCGAnnotatedSessionEventTap, mouseMask) == 1);
+
+    // Multi-tap same-tapPoint mask disambiguation (Session HEAD + SessionTail, AnnotatedHead + AnnotatedTail)
+    const CGEventMask moveSplitMask = CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDragged);
+    const CGEventMask fullMask = mouseMask | kbdMask | moveSplitMask;
+    CGEventTapInformation multiOwn[3];
+    memset(multiOwn, 0, sizeof(multiOwn));
+    // Newest-first at pt=2: [0]=own full tail (reseated), [1]=foreign mouse tap, [2]=own moveSplit head (stale!)
+    multiOwn[0].tapPoint = kCGAnnotatedSessionEventTap;
+    multiOwn[0].tappingProcess = myPid;
+    multiOwn[0].enabled = true;
+    multiOwn[0].eventsOfInterest = fullMask;
+    multiOwn[1].tapPoint = kCGAnnotatedSessionEventTap;
+    multiOwn[1].tappingProcess = otherPid;
+    multiOwn[1].enabled = true;
+    multiOwn[1].eventsOfInterest = mouseMask;
+    multiOwn[2].tapPoint = kCGAnnotatedSessionEventTap;
+    multiOwn[2].tappingProcess = myPid;
+    multiOwn[2].enabled = true;
+    multiOwn[2].eventsOfInterest = moveSplitMask;
+    // Full tail is already newest (0), while moveSplit head is behind foreign mouse tap (1)!
+    assert(sdTapListHasNewerForeignTap(multiOwn, 3, myPid, kCGAnnotatedSessionEventTap, fullMask) == 0);
+    assert(sdTapListHasNewerForeignTap(multiOwn, 3, myPid, kCGAnnotatedSessionEventTap, moveSplitMask) == 1);
+    // If foreign tap is keyboard-only, moveSplit head does NOT overlap and needs no reseat (0).
+    multiOwn[1].eventsOfInterest = kbdMask;
+    assert(sdTapListHasNewerForeignTap(multiOwn, 3, myPid, kCGAnnotatedSessionEventTap, moveSplitMask) == 0);
+
+    // Sliding-window burst limiter: rapid consecutive AI actions (e.g. 200ms apart) allowed,
+    // <100ms duplicate blocked, and >8 reseats in 2s triggers 2s ping-pong backoff.
+    SDTapReseatLimiter lim;
+    memset(&lim, 0, sizeof(lim));
+    uint64_t t = 10000000ULL;
+    assert(sdTapReseatLimiterAllow(&lim, t) == 1);
+    assert(sdTapReseatLimiterAllow(&lim, t + 50000ULL) == 0);   // < 100ms min gap
+    for (int i = 1; i < SD_TAP_RESEAT_BURST_MAX; i++) {
+        t += 150000ULL; // 150ms spacing: back-to-back move/click actions within 2s
+        assert(sdTapReseatLimiterAllow(&lim, t) == 1);
+    }
+    // 9th attempt within the 2.0s window enters 2.0s backoff
+    t += 150000ULL;
+    assert(sdTapReseatLimiterAllow(&lim, t) == 0);
+    assert(sdTapReseatLimiterAllow(&lim, t + 1000000ULL) == 0); // still in backoff
+    assert(sdTapReseatLimiterAllow(&lim, t + 1999999ULL) == 0); // still in backoff
+    // Recovers cleanly once backoff expires
+    assert(sdTapReseatLimiterAllow(&lim, t + SD_TAP_RESEAT_BACKOFF_USEC) == 1);
+
+    // Backward clock jump safety (no uint64 underflow / permanent lockout)
+    assert(sdTapReseatLimiterAllow(&lim, 5000000ULL) == 1);
+
+    printf("[PASS] Test 7: CGGetEventTapList newer-foreign-tap audit & burst limiter\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *bridgeBin = (argc > 1) ? argv[1] : "./SkyproHIDBridge";
@@ -625,6 +771,8 @@ int main(int argc, char **argv) {
     test_randomized_bridge_socket(bridgeBin);
     test_allow_uid_rejection(bridgeBin);
     test_input_method_filter();
+    test_cursor_micro_step();
+    test_tap_order_audit();
     printf("ALL SKYPRO HID PROTOCOL & RANDOMIZED SOCKET TESTS PASSED!\n");
     return 0;
 }

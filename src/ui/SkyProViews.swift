@@ -520,21 +520,6 @@ struct SkyProRootView: View {
                 }
 
                 Divider()
-                Menu(l10n.s("实验性功能", "Experimental")) {
-                    Button(action: { vm.setHumanizeMouseEnabled(!vm.humanizeMouseEnabled) }) {
-                        if vm.humanizeMouseEnabled {
-                            Label(
-                                l10n.s("[实验性] 拟人鼠标轨迹（抖动 · 过冲）", "[Experimental] Humanized Cursor (Jitter · Overshoot)"),
-                                systemImage: "checkmark"
-                            )
-                        } else {
-                            Text(l10n.s("[实验性] 拟人鼠标轨迹（抖动 · 过冲）", "[Experimental] Humanized Cursor (Jitter · Overshoot)"))
-                        }
-                    }
-                    .disabled(!vm.allReady)
-                }
-
-                Divider()
                 Button(vm.isTestLabRunning
                        ? l10n.s("关闭测试面板", "Close Test Lab")
                        : l10n.s("打开测试面板 (SkyproTester)", "Open Test Lab (SkyproTester)")) {
@@ -568,22 +553,13 @@ struct SkyProRootView: View {
             return l10n.s("3 项就绪后自动解锁", "3 items required to unlock")
         }
         if vm.mirrorEnabled && vm.vhidInputEnabled {
-            return vm.humanizeMouseEnabled
-                ? l10n.s("运行正常 · 实验性拟人", "Running · Exp. Humanize")
-                : l10n.s("运行正常", "Running")
+            return l10n.s("运行正常", "Running")
         }
         if vm.mirrorEnabled {
-            return vm.humanizeMouseEnabled
-                ? l10n.s("镜像 + 实验性拟人", "Mirror + Exp. Humanize")
-                : l10n.s("仅镜像运行中", "Mirror Only")
+            return l10n.s("仅镜像运行中", "Mirror Only")
         }
         if vm.vhidInputEnabled {
-            return vm.humanizeMouseEnabled
-                ? l10n.s("虚拟 HID + 实验性拟人", "HID + Exp. Humanize")
-                : l10n.s("仅虚拟 HID 运行中", "HID Only")
-        }
-        if vm.humanizeMouseEnabled {
-            return l10n.s("仅实验性拟人运行中", "Exp. Humanize Only")
+            return l10n.s("仅虚拟 HID 运行中", "HID Only")
         }
         return l10n.s("已暂停", "Paused")
     }

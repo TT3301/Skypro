@@ -24,7 +24,6 @@ static char            gLogPathBuf[512];
 _Atomic int   gPrerequisitesReady = 0;
 _Atomic int   gMirrorEnabled      = 1;
 _Atomic int   gInputMode          = SDInputModeKarabinerVHID;
-_Atomic int   gHumanizeMouse      = 0; // Experimental: off by default ("宁可不开，绝不错杀")
 _Atomic pid_t gFrontmostPid       = 0;
 _Atomic int   gSLSOk              = 0;
 _Atomic int   gTapReady           = 0;
@@ -37,6 +36,8 @@ _Atomic unsigned long long gCapturedFrames       = 0;
 _Atomic unsigned long long gCaptureFails         = 0;
 _Atomic unsigned long long gCaptureCalls         = 0;
 _Atomic unsigned long long gMode2ARelayCount     = 0;
+_Atomic unsigned long long gVHIDMouseMoveCount   = 0;
+_Atomic unsigned long long gWarpFallbackCount    = 0;
 _Atomic unsigned long long gDroppedUnicode       = 0;
 _Atomic unsigned long long gPassthroughNormCount = 0;
 _Atomic unsigned long long gExitFixCount         = 0;
@@ -183,9 +184,6 @@ void sdLoadPrefs(void) {
         int m = (int)[ud integerForKey:@"SDInputMode"];
         atomic_store(&gInputMode, (m == SDInputModeOff) ? SDInputModeOff : SDInputModeKarabinerVHID);
     }
-    if ([ud objectForKey:@"SDHumanizeMouse"] != nil) {
-        atomic_store(&gHumanizeMouse, [ud boolForKey:@"SDHumanizeMouse"] ? 1 : 0);
-    }
     pthread_mutex_unlock(&gPrefsLock);
 }
 
@@ -194,7 +192,6 @@ void sdSavePrefs(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setBool:(atomic_load(&gMirrorEnabled) != 0) forKey:@"SDMirrorEnabled"];
     [ud setInteger:atomic_load(&gInputMode) forKey:@"SDInputMode"];
-    [ud setBool:(atomic_load(&gHumanizeMouse) != 0) forKey:@"SDHumanizeMouse"];
     [ud synchronize];
     pthread_mutex_unlock(&gPrefsLock);
 }

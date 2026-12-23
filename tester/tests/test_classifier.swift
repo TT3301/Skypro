@@ -111,6 +111,14 @@ private func runLogWriterTests() {
     let content2 = (try? String(contentsOfFile: tempPath, encoding: .utf8)) ?? "NONEMPTY"
     expect(content2.isEmpty, "Log file must be empty after reset()")
 
+    writer.appendLineAsync("before reset")
+    writer.reset()
+    let records = (0..<1200).map { "记录 \($0) 🚀" }
+    for line in records { writer.appendLineAsync(line) }
+    writer.flush()
+    let result = try? String(contentsOfFile: tempPath, encoding: .utf8)
+    expect(result == records.joined(separator: "\n") + "\n", "All queued log records must survive flush in order")
+
     chmod(tempPath, 0o644)
     writer.appendLine("line-3")
     expect(filePermissions(tempPath) == 0o600, "appendLine() must tighten pre-existing file mode to 0600")

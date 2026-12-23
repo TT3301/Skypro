@@ -23,7 +23,6 @@ final class SkyProViewModel: ObservableObject {
 
     @Published var mirrorEnabled = true
     @Published var vhidInputEnabled = true
-    @Published var humanizeMouseEnabled = false
     @Published var protectedWindows: Int32 = 0
 
     @Published var isDriverBusy = false
@@ -167,7 +166,6 @@ final class SkyProViewModel: ObservableObject {
         let nextAll    = (snap.allPrerequisitesReady != 0)
         let nextMirror   = (snap.mirrorEnabled != 0)
         let nextInput    = (snap.vhidInputEnabled != 0)
-        let nextHumanize = (snap.humanizeMouseEnabled != 0)
         let nextProt     = snap.protectedWindows
 
         var chromeChanged = false
@@ -182,7 +180,6 @@ final class SkyProViewModel: ObservableObject {
         if allReady               != nextAll      { allReady               = nextAll;      chromeChanged = true }
         if mirrorEnabled          != nextMirror   { mirrorEnabled          = nextMirror;   chromeChanged = true }
         if vhidInputEnabled       != nextInput    { vhidInputEnabled       = nextInput;    chromeChanged = true }
-        if humanizeMouseEnabled   != nextHumanize { humanizeMouseEnabled   = nextHumanize; chromeChanged = true }
         if protectedWindows       != nextProt     { protectedWindows       = nextProt }
         // When hidden, workspace notifications keep the badge up to date.
         // Recheck on display or if either subscription is unavailable.
@@ -440,15 +437,6 @@ final class SkyProViewModel: ObservableObject {
         refreshNow(forceNotify: true)
     }
 
-    func setHumanizeMouseEnabled(_ enabled: Bool) {
-        guard allReady else { return }
-        sdCoreSetHumanizeMouseEnabled(enabled)
-        refreshNow(forceNotify: true)
-        showToast(enabled
-            ? l10n.s("已开启 [实验性] 拟人鼠标轨迹", "Enabled [Experimental] Humanized Cursor")
-            : l10n.s("已关闭 [实验性] 拟人鼠标轨迹", "Disabled [Experimental] Humanized Cursor"))
-    }
-
     var isProtectionActive: Bool {
         allReady && (mirrorEnabled || vhidInputEnabled)
     }
@@ -465,9 +453,6 @@ final class SkyProViewModel: ObservableObject {
         guard allReady else { return }
         sdCoreSetMirrorEnabled(enabled)
         sdCoreSetVHIDInputEnabled(enabled)
-        if !enabled && humanizeMouseEnabled {
-            sdCoreSetHumanizeMouseEnabled(false)
-        }
         refreshNow(forceNotify: true)
     }
 

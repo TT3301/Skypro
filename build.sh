@@ -16,7 +16,6 @@ cp tester/resources/Info.plist "$HELPER_TESTER/Contents/Info.plist"
 echo "[1/6] Compiling Objective-C/C real-time core engine (ARM64 -O3)..."
 CORE_SRCS=(
   src/common/sd_macos_compat.m
-  src/common/sd_human_mouse.c
   src/app/SkyProCoreBridge.m
   src/app/sd_state.m
   src/app/sd_skylight.m
@@ -57,6 +56,7 @@ swiftc -O -whole-module-optimization -swift-version 5 \
   -framework ApplicationServices \
   -framework CoreGraphics \
   -framework IOKit \
+  src/ui/InputActivity.swift \
   src/ui/Localization.swift \
   src/ui/PanelGeometry.swift \
   src/ui/PermissionDockHelper.swift \

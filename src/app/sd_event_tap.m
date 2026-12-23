@@ -11,21 +11,289 @@
 #import "sd_macos_compat.h"
 #import "sd_mirror.h"
 #import "sd_state.h"
+#import "sd_tap_order.h"
 #import "sd_vhid_client.h"
 
 #import <ApplicationServices/ApplicationServices.h>
+#include <errno.h>
 #include <libproc.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-static pthread_mutex_t gTapStateLock    = PTHREAD_MUTEX_INITIALIZER;
-static CFMachPortRef   gTapHID          = NULL;
-static CFMachPortRef   gTapSession      = NULL;
-static CFMachPortRef   gTapAnnotated    = NULL;
-static CFRunLoopRef    gTapRunLoop      = NULL;
-static _Atomic int     gHasAnnotatedTap = 0;
-static _Atomic int     gTapInvalidated  = 0;
+static pthread_mutex_t    gTapStateLock      = PTHREAD_MUTEX_INITIALIZER;
+static CFMachPortRef      gTapHID            = NULL;
+static CFMachPortRef      gTapSession        = NULL;
+static CFMachPortRef      gTapSessionTail    = NULL;
+static CFMachPortRef      gTapAnnotatedHead  = NULL;
+static CFMachPortRef      gTapAnnotated      = NULL;
+static CFRunLoopRef       gTapRunLoop        = NULL;
+static CFRunLoopSourceRef gTapReseatWakeSrc  = NULL;
+static _Atomic int        gHasAnnotatedTap   = 0;
+static _Atomic int        gTapInvalidated    = 0;
+
+#define SD_RESEAT_HID       0x01
+#define SD_RESEAT_ANNOTATED 0x02
+#define SD_RESEAT_SES_TAIL  0x04
+#define SD_RESEAT_ANN_HEAD  0x08
+#define SD_TAP_ID_MASK      0x0FULL
+#define SD_TAP_REFCON(id, gen) ((void *)(uintptr_t)(((uint64_t)(gen) << 4) | ((uint64_t)(id) & SD_TAP_ID_MASK)))
+
+static _Atomic int                gTapReseatFlags     = 0;
+static _Atomic uint64_t           gCurrentHIDGen      = 1;
+static _Atomic uint64_t           gCurrentSesTailGen  = 1;
+static _Atomic uint64_t           gCurrentAnnHeadGen  = 1;
+static _Atomic uint64_t           gCurrentAnnGen      = 1;
+static _Atomic uint64_t           gLastOrderAuditUsec = 0;
+static _Atomic uint64_t           gLastRelayAuditUsec = 0;
+static _Atomic unsigned long long gReseatHIDCount     = 0;
+static _Atomic unsigned long long gReseatSesTailCount = 0;
+static _Atomic unsigned long long gReseatAnnHeadCount = 0;
+static _Atomic unsigned long long gReseatAnnCount     = 0;
+static _Atomic unsigned long long gReseatTimeoutCount = 0;
+
+static pthread_mutex_t    gReseatSyncLock       = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t     gReseatSyncCond       = PTHREAD_COND_INITIALIZER;
+static SDTapReseatLimiter gReseatLimiterHID     = {0};
+static SDTapReseatLimiter gReseatLimiterSesTail = {0};
+static SDTapReseatLimiter gReseatLimiterAnn     = {0};
+static uint64_t           gTapReseatDoneGen     = 0;
+static int                gTapReseatInFlight    = 0;
+
+static void reseatWakePerform(void *info) {
+    (void)info;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+static BOOL signalTapRunLoopForReseat(void) {
+    BOOL signaled = NO;
+    pthread_mutex_lock(&gTapStateLock);
+    if (gTapRunLoop) {
+        if (gTapReseatWakeSrc) {
+            CFRunLoopSourceSignal(gTapReseatWakeSrc);
+            CFRunLoopWakeUp(gTapRunLoop);
+        } else {
+            CFRunLoopStop(gTapRunLoop);
+        }
+        signaled = YES;
+    }
+    pthread_mutex_unlock(&gTapStateLock);
+    return signaled;
+}
+
+static struct timespec makeAbsDeadlineMs(uint32_t ms) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec ts;
+    ts.tv_sec  = tv.tv_sec;
+    ts.tv_nsec = (tv.tv_usec + (long)ms * 1000L) * 1000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+
+static const CGEventMask kSDTapBaseMask =
+    CGEventMaskBit(kCGEventMouseMoved)         |
+    CGEventMaskBit(kCGEventLeftMouseDown)      |
+    CGEventMaskBit(kCGEventLeftMouseUp)        |
+    CGEventMaskBit(kCGEventRightMouseDown)     |
+    CGEventMaskBit(kCGEventRightMouseUp)       |
+    CGEventMaskBit(kCGEventOtherMouseDown)     |
+    CGEventMaskBit(kCGEventOtherMouseUp)       |
+    CGEventMaskBit(kCGEventLeftMouseDragged)   |
+    CGEventMaskBit(kCGEventRightMouseDragged)  |
+    CGEventMaskBit(kCGEventOtherMouseDragged)  |
+    CGEventMaskBit(kCGEventScrollWheel)        |
+    CGEventMaskBit(kCGEventKeyDown)            |
+    CGEventMaskBit(kCGEventKeyUp)              |
+    CGEventMaskBit(kCGEventFlagsChanged)       |
+    CGEventMaskBit(kCGEventSystemDefined);
+
+// Narrow hover/drag mask for the Session-tail -> AnnotatedSession-head f42 bridge.
+// On macOS, when an active foreground app differs from a background window under the cursor
+// (acceptsMouseMovedEvents=true), WindowServer clones the background MouseMoved copy AFTER
+// kCGSessionEventTap and BEFORE kCGAnnotatedSessionEventTap (bypassing pt=2). Clearing f42
+// at Session tail (after foreign pt=1 taps) and re-stamping at AnnotatedSession head (before
+// foreign pt=2 taps) guarantees:
+//   - foreign pt=1 & pt=2 monitors still observe f42, AND
+//   - BOTH background and foreground apps receive MouseMoved intact with f42 == 0.
+static const CGEventMask kSDTapMoveSplitMask =
+    CGEventMaskBit(kCGEventMouseMoved)         |
+    CGEventMaskBit(kCGEventLeftMouseDragged)   |
+    CGEventMaskBit(kCGEventRightMouseDragged)  |
+    CGEventMaskBit(kCGEventOtherMouseDragged);
+
+static inline CGEventMask sdAnnotatedTapMask(void) {
+    return sdMacOSExcludeSystemDefinedFromAnnotatedTap()
+        ? (kSDTapBaseMask & ~CGEventMaskBit(kCGEventSystemDefined))
+        : kSDTapBaseMask;
+}
+
+static inline BOOL sdTapShouldBeActive(int mode);
+
+static void sdAuditTapOrderAndReseat(BOOL waitForDone, uint32_t maxWaitMs) {
+    if (!atomic_load_explicit(&gTapReady, memory_order_relaxed) ||
+        !sdTapShouldBeActive(atomic_load_explicit(&gInputMode, memory_order_relaxed))) {
+        return;
+    }
+
+    // If an async audit already started a reseat milliseconds ago, let the relay worker
+    // join its completion first so the VHID report never races ahead of the new tail tap.
+    if (waitForDone) {
+        pthread_mutex_lock(&gReseatSyncLock);
+        if (gTapReseatInFlight > 0) {
+            uint64_t startGen = gTapReseatDoneGen;
+            struct timespec ts = makeAbsDeadlineMs(maxWaitMs);
+            while (gTapReseatInFlight > 0 && gTapReseatDoneGen == startGen &&
+                   !atomic_load_explicit(&gTapInvalidated, memory_order_acquire)) {
+                if (pthread_cond_timedwait(&gReseatSyncCond, &gReseatSyncLock, &ts) == ETIMEDOUT) {
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&gReseatSyncLock);
+    }
+
+    // Single-IPC fast path when <= 64 taps exist (typical macOS desktop has ~20-35 taps).
+    CGEventTapInformation stackBuf[64];
+    CGEventTapInformation *list = stackBuf;
+    uint32_t actual = 0;
+    CGError rc = CGGetEventTapList(64, stackBuf, &actual);
+    if (rc != kCGErrorSuccess || actual == 0) return;
+
+    if (actual >= 64) {
+        uint32_t total = 0;
+        if (CGGetEventTapList(0, NULL, &total) == kCGErrorSuccess && total > 64) {
+            if (total > 256) total = 256;
+            CGEventTapInformation *heapList =
+                (CGEventTapInformation *)malloc(sizeof(CGEventTapInformation) * total);
+            if (heapList) {
+                uint32_t heapActual = 0;
+                if (CGGetEventTapList(total, heapList, &heapActual) == kCGErrorSuccess && heapActual > 0) {
+                    list = heapList;
+                    actual = heapActual;
+                } else {
+                    free(heapList);
+                }
+            }
+        }
+    }
+
+    pid_t myPid = getpid();
+    int needHID     = sdTapListHasNewerForeignTap(list, actual, myPid, kCGHIDEventTap, kSDTapBaseMask);
+    int needSesTail = sdTapListHasNewerForeignTap(list, actual, myPid, kCGSessionEventTap, kSDTapMoveSplitMask);
+    int needAnnHead = sdTapListHasNewerForeignTap(list, actual, myPid, kCGAnnotatedSessionEventTap, kSDTapMoveSplitMask);
+    int needAnn     = sdTapListHasNewerForeignTap(list, actual, myPid, kCGAnnotatedSessionEventTap, sdAnnotatedTapMask());
+    if (list != stackBuf) free(list);
+
+    if (!needHID && !needSesTail && !needAnnHead && !needAnn) return;
+
+    uint64_t now = sdNowUsec();
+    int flags = 0;
+    uint64_t startGen = 0;
+    BOOL shouldWait = NO;
+
+    pthread_mutex_lock(&gReseatSyncLock);
+    if (gTapReseatInFlight > 0) {
+        startGen = gTapReseatDoneGen;
+        shouldWait = waitForDone;
+    } else {
+        if (needHID && sdTapReseatLimiterAllow(&gReseatLimiterHID, now)) {
+            flags |= SD_RESEAT_HID;
+        }
+        if (needSesTail && sdTapReseatLimiterAllow(&gReseatLimiterSesTail, now)) {
+            flags |= SD_RESEAT_SES_TAIL;
+        }
+        if ((needAnnHead || needAnn) && sdTapReseatLimiterAllow(&gReseatLimiterAnn, now)) {
+            if (needAnnHead) flags |= SD_RESEAT_ANN_HEAD;
+            if (needAnn)     flags |= SD_RESEAT_ANNOTATED;
+        }
+        if (flags != 0) {
+            startGen = gTapReseatDoneGen;
+            gTapReseatInFlight = 1;
+            atomic_fetch_or_explicit(&gTapReseatFlags, flags, memory_order_acq_rel);
+            shouldWait = waitForDone;
+        }
+    }
+    pthread_mutex_unlock(&gReseatSyncLock);
+
+    if (flags != 0) {
+        if (!signalTapRunLoopForReseat()) {
+            pthread_mutex_lock(&gReseatSyncLock);
+            gTapReseatInFlight = 0;
+            gTapReseatDoneGen++;
+            pthread_cond_broadcast(&gReseatSyncCond);
+            pthread_mutex_unlock(&gReseatSyncLock);
+            return;
+        }
+    }
+
+    if (shouldWait) {
+        BOOL timedOut = NO;
+        pthread_mutex_lock(&gReseatSyncLock);
+        struct timespec ts = makeAbsDeadlineMs(maxWaitMs);
+        while (gTapReseatInFlight > 0 && gTapReseatDoneGen == startGen &&
+               !atomic_load_explicit(&gTapInvalidated, memory_order_acquire)) {
+            if (pthread_cond_timedwait(&gReseatSyncCond, &gReseatSyncLock, &ts) == ETIMEDOUT) {
+                timedOut = YES;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&gReseatSyncLock);
+        if (timedOut) {
+            unsigned long long tc = atomic_fetch_add_explicit(&gReseatTimeoutCount, 1, memory_order_relaxed) + 1;
+            if (tc <= 10 || (tc % 50) == 0) {
+                sdLog("eventtap reseat wait timed out #%llu after %ums", tc, maxWaitMs);
+            }
+        }
+    }
+}
+
+static void sdAuditTapOrderAndReseatIfNeeded(void) {
+    sdAuditTapOrderAndReseat(NO, 0);
+}
+
+void sdEventTapEnsureOrderBeforeRelay(BOOL urgent) {
+    if (!atomic_load_explicit(&gTapReady, memory_order_relaxed) ||
+        !sdTapShouldBeActive(atomic_load_explicit(&gInputMode, memory_order_relaxed))) {
+        return;
+    }
+
+    uint64_t now = sdNowUsec();
+    if (!urgent) {
+        // Fast check: if a reseat is already in flight, always join it even within the 80ms window.
+        pthread_mutex_lock(&gReseatSyncLock);
+        int inFlight = gTapReseatInFlight;
+        pthread_mutex_unlock(&gReseatSyncLock);
+        if (!inFlight) {
+            uint64_t prev = atomic_load_explicit(&gLastRelayAuditUsec, memory_order_relaxed);
+            if (prev != 0 && now >= prev && (now - prev) < 80000ULL) {
+                return;
+            }
+        }
+    }
+    atomic_store_explicit(&gLastRelayAuditUsec, now, memory_order_relaxed);
+    // Allow up to 80ms for WindowServer CGEventTapCreate/teardown under load; normal reseat
+    // wakes immediately via pthread_cond_broadcast in 1-20ms.
+    sdAuditTapOrderAndReseat(YES, 80);
+}
+
+static void sdScheduleTapOrderAuditIfDue(void) {
+    if (!gAsyncActionQueue) return;
+    uint64_t now = sdNowUsec();
+    uint64_t prev = atomic_load_explicit(&gLastOrderAuditUsec, memory_order_relaxed);
+    if (prev != 0 && now >= prev && (now - prev) < 150000ULL) return;
+    if (atomic_compare_exchange_strong_explicit(&gLastOrderAuditUsec, &prev, now,
+                                                memory_order_acq_rel, memory_order_relaxed)) {
+        dispatch_async(gAsyncActionQueue, ^{
+            sdAuditTapOrderAndReseatIfNeeded();
+        });
+    }
+}
 
 static int gLastUnicodeKeyCode = -1; // EventTap thread only
 
@@ -82,27 +350,24 @@ static int isInputMethodPid(pid_t pid) {
 
 static inline BOOL sdTapShouldBeActive(int mode) {
     return (atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) != 0 &&
-            (mode == SDInputModeKarabinerVHID ||
-             atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0));
+            mode == SDInputModeKarabinerVHID);
 }
 
 static void syncTapEnableLocked(int mode) {
     BOOL shouldEnable = sdTapShouldBeActive(mode);
     if (shouldEnable) {
-        if (gTapHID)       CGEventTapEnable(gTapHID, true);
-        if (gTapSession)   CGEventTapEnable(gTapSession, true);
-        if (gTapAnnotated) CGEventTapEnable(gTapAnnotated, true);
+        if (gTapHID)           CGEventTapEnable(gTapHID, true);
+        if (gTapSession)       CGEventTapEnable(gTapSession, true);
+        if (gTapSessionTail)   CGEventTapEnable(gTapSessionTail, true);
+        if (gTapAnnotatedHead) CGEventTapEnable(gTapAnnotatedHead, true);
+        if (gTapAnnotated)     CGEventTapEnable(gTapAnnotated, true);
     } else {
-        if (gTapHID)       CGEventTapEnable(gTapHID, false);
-        if (gTapSession)   CGEventTapEnable(gTapSession, false);
-        if (gTapAnnotated) CGEventTapEnable(gTapAnnotated, false);
+        if (gTapHID)           CGEventTapEnable(gTapHID, false);
+        if (gTapSession)       CGEventTapEnable(gTapSession, false);
+        if (gTapSessionTail)   CGEventTapEnable(gTapSessionTail, false);
+        if (gTapAnnotatedHead) CGEventTapEnable(gTapAnnotatedHead, false);
+        if (gTapAnnotated)     CGEventTapEnable(gTapAnnotated, false);
     }
-}
-
-void sdSyncTapEnableForMode(int mode) {
-    pthread_mutex_lock(&gTapStateLock);
-    syncTapEnableLocked(mode);
-    pthread_mutex_unlock(&gTapStateLock);
 }
 
 void sdSyncPrerequisitesState(BOOL allReady) {
@@ -133,10 +398,17 @@ static void invalidateTapsLocked(void) {
     atomic_store(&gHasAnnotatedTap, 0);
     gTapHID = NULL;
     gTapSession = NULL;
+    gTapSessionTail = NULL;
+    gTapAnnotatedHead = NULL;
     gTapAnnotated = NULL;
     sdRelayEnqueueResetAll();
     if (gTapRunLoop) {
-        CFRunLoopStop(gTapRunLoop);
+        if (gTapReseatWakeSrc) {
+            CFRunLoopSourceSignal(gTapReseatWakeSrc);
+            CFRunLoopWakeUp(gTapRunLoop);
+        } else {
+            CFRunLoopStop(gTapRunLoop);
+        }
     }
 }
 
@@ -151,7 +423,7 @@ static void handleTapDisabled(int tapId, const char *reason) {
     pthread_mutex_lock(&gTapStateLock);
     int mode = atomic_load_explicit(&gInputMode, memory_order_relaxed);
     BOOL shouldEnable = sdTapShouldBeActive(mode);
-    if (!(gTapHID && gTapSession && gTapAnnotated)) {
+    if (!(gTapHID && gTapSession && gTapSessionTail && gTapAnnotatedHead && gTapAnnotated)) {
         pthread_mutex_unlock(&gTapStateLock);
         return;
     }
@@ -161,15 +433,21 @@ static void handleTapDisabled(int tapId, const char *reason) {
     }
     CGEventTapEnable(gTapHID, true);
     CGEventTapEnable(gTapSession, true);
+    CGEventTapEnable(gTapSessionTail, true);
+    CGEventTapEnable(gTapAnnotatedHead, true);
     CGEventTapEnable(gTapAnnotated, true);
     BOOL ok = CGEventTapIsEnabled(gTapHID) &&
               CGEventTapIsEnabled(gTapSession) &&
+              CGEventTapIsEnabled(gTapSessionTail) &&
+              CGEventTapIsEnabled(gTapAnnotatedHead) &&
               CGEventTapIsEnabled(gTapAnnotated);
     if (!ok) {
-        sdLog("eventtap %s re-enable failed (tapId=%d hid=%d ses=%d ann=%d) -> invalidate & rebuild",
+        sdLog("eventtap %s re-enable failed (tapId=%d hid=%d ses=%d sesTail=%d annHead=%d ann=%d) -> invalidate & rebuild",
               reason, tapId,
               CGEventTapIsEnabled(gTapHID) ? 1 : 0,
               CGEventTapIsEnabled(gTapSession) ? 1 : 0,
+              CGEventTapIsEnabled(gTapSessionTail) ? 1 : 0,
+              CGEventTapIsEnabled(gTapAnnotatedHead) ? 1 : 0,
               CGEventTapIsEnabled(gTapAnnotated) ? 1 : 0);
         invalidateTapsLocked();
     }
@@ -187,19 +465,24 @@ void sdEventTapHealthCheck(void) {
     BOOL shouldEnable = sdTapShouldBeActive(mode);
     if (shouldEnable &&
         ((gTapAnnotated && !CGEventTapIsEnabled(gTapAnnotated)) ||
+         (gTapAnnotatedHead && !CGEventTapIsEnabled(gTapAnnotatedHead)) ||
+         (gTapSessionTail && !CGEventTapIsEnabled(gTapSessionTail)) ||
          (gTapHID && !CGEventTapIsEnabled(gTapHID)) ||
          (gTapSession && !CGEventTapIsEnabled(gTapSession)))) {
         sdLog("health-guard: VHID event tap found disabled, re-enabling");
         syncTapEnableLocked(mode);
-        if (!(gTapHID && gTapSession && gTapAnnotated &&
+        if (!(gTapHID && gTapSession && gTapSessionTail && gTapAnnotatedHead && gTapAnnotated &&
               CGEventTapIsEnabled(gTapHID) &&
               CGEventTapIsEnabled(gTapSession) &&
+              CGEventTapIsEnabled(gTapSessionTail) &&
+              CGEventTapIsEnabled(gTapAnnotatedHead) &&
               CGEventTapIsEnabled(gTapAnnotated))) {
             sdLog("health-guard: re-enable failed -> invalidate & rebuild");
             invalidateTapsLocked();
         }
     }
     pthread_mutex_unlock(&gTapStateLock);
+    sdAuditTapOrderAndReseatIfNeeded();
 }
 
 void sdSetInputMode(int newMode) {
@@ -216,6 +499,12 @@ void sdSetInputMode(int newMode) {
     atomic_store(&gInputMode, newMode);
     syncTapEnableLocked(newMode);
     pthread_mutex_unlock(&gTapStateLock);
+
+    if (newMode == SDInputModeKarabinerVHID && gAsyncActionQueue) {
+        dispatch_async(gAsyncActionQueue, ^{
+            sdAuditTapOrderAndReseatIfNeeded();
+        });
+    }
 
     sdSavePrefs();
     sdLog("input mode changed: %s -> %s", sdInputModeKey(oldMode), sdInputModeKey(newMode));
@@ -297,7 +586,7 @@ static void sdNormalizePassthroughEvent(CGEventRef ev, CGEventType type) {
 
 static void sdSetCarryF42(int64_t f42) {
     atomic_store_explicit(&gCarryF42, f42, memory_order_release);
-    atomic_store_explicit(&gCarryF42ExpireUsec, sdNowUsec() + 450000ULL, memory_order_release);
+    atomic_store_explicit(&gCarryF42ExpireUsec, sdNowUsec() + SD_CARRY_F42_TTL_USEC, memory_order_release);
 }
 
 static int buildRelayItemFromCGEvent(CGEventType type, CGEventRef ev, SDRelayItem *out, BOOL isFinalTap) {
@@ -455,8 +744,19 @@ static inline void resetHeldVHIDIfOffline(CGEventType type) {
 static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon, int *outCleanFastPath) {
     (void)proxy;
     *outCleanFastPath = 0;
-    intptr_t tapId = (intptr_t)refcon; // 1=HID, 2=Session, 3=Annotated
+    uintptr_t rawRef = (uintptr_t)refcon;
+    intptr_t tapId = (intptr_t)(rawRef & SD_TAP_ID_MASK); // 1=HID, 2=Session, 3=Annotated
+    uint64_t tapGen = (uint64_t)(rawRef >> 4);
     int mode = atomic_load_explicit(&gInputMode, memory_order_relaxed);
+
+    // Retired tap generation draining in-flight Mach messages during hot-swap re-seating:
+    // immediately pass through untouched so an old AnnotatedSession tap NEVER strips f42
+    // ahead of a newly registered upstream monitor, and an old HID tap never double-relays.
+    if (__builtin_expect((tapId == 3 && tapGen != atomic_load_explicit(&gCurrentAnnGen, memory_order_acquire)) ||
+                         (tapId == 1 && tapGen != atomic_load_explicit(&gCurrentHIDGen, memory_order_acquire)), 0)) {
+        *outCleanFastPath = 1;
+        return event;
+    }
 
     if (__builtin_expect(type == kCGEventTapDisabledByTimeout, 0)) {
         sdLog("eventtap timeout disabled: tapId=%ld mode=%s -> re-enabling",
@@ -469,59 +769,9 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         return event;
     }
 
-    int humanizeOnly = (mode != SDInputModeKarabinerVHID &&
-                        atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0);
     if (__builtin_expect(!atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) ||
                          !atomic_load_explicit(&gTapReady, memory_order_relaxed) ||
-                         (mode != SDInputModeKarabinerVHID && !humanizeOnly), 0)) {
-        return event;
-    }
-
-    // Standalone experimental Humanized Cursor mode (when Kernel Virtual HID switch is OFF):
-    // touch ONLY synthetic pointer events (f41 != 0); leave keyboard, scroll & physical input untouched.
-    if (__builtin_expect(humanizeOnly, 0)) {
-        if (!isMouseButtonOrMoveType(type)) {
-            *outCleanFastPath = 1;
-            return event;
-        }
-        int64_t f41h = CGEventGetIntegerValueField(event, 41);
-        if (f41h == 0) {
-            if (tapId == 1) {
-                int64_t f87h = CGEventGetIntegerValueField(event, 87);
-                if (f87h != 0) {
-                    sdRelayRecordRealCursor(CGEventGetLocation(event));
-                    uint32_t actBtns = atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed);
-                    if (__builtin_expect(actBtns != 0, 0)) {
-                        int64_t vhidMouse = atomic_load_explicit(&gVHIDMouseDevID, memory_order_relaxed);
-                        // Require known vhidMouse != 0 so an unlearned/stale ID never self-aborts VHID clicks.
-                        if (vhidMouse != 0 && f87h != vhidMouse &&
-                            (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp ||
-                             type == kCGEventRightMouseDown || type == kCGEventRightMouseUp ||
-                             type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
-                            sdRelayEnqueueResetAll();
-                        }
-                    }
-                }
-            }
-            *outCleanFastPath = 1;
-            return event;
-        }
-        if (!atomic_load_explicit(&gVHIDMouseReady, memory_order_relaxed)) {
-            resetHeldVHIDIfOffline(type);
-            *outCleanFastPath = 1;
-            return event;
-        }
-        if (__builtin_expect(f41h > 0 && isInputMethodPid((pid_t)f41h), 0)) {
-            *outCleanFastPath = 1;
-            return event;
-        }
-        sdRelayNotifySyntheticMouseWarp();
-        SDRelayItem hItem;
-        if (buildRelayItemFromCGEvent(type, event, &hItem, YES) == 1) {
-            sdRelayEnqueue(&hItem);
-            return NULL;
-        }
-        *outCleanFastPath = 1;
+                         mode != SDInputModeKarabinerVHID, 0)) {
         return event;
     }
 
@@ -539,16 +789,11 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                 if (__builtin_expect(!atomic_load_explicit(&gLearnedMouseOk, memory_order_relaxed), 0)) {
                     sdLearnHardwareDevID(type, f87);
                 }
-                if (__builtin_expect(tapId == 1 &&
-                                     atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0, 0)) {
-                    sdRelayRecordRealCursor(CGEventGetLocation(event));
-                }
                 int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
                 if (__builtin_expect(carry != 0, 0)) {
                     if (tapId == 1 || tapId == 2) {
-                        int64_t vhidMouse = atomic_load_explicit(&gVHIDMouseDevID, memory_order_relaxed);
-                        uint64_t expire   = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
-                        if (vhidMouse != 0 && f87 == vhidMouse && sdNowUsec() < expire) {
+                        uint64_t expire = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
+                        if (sdVHIDMatchesMouseDevID(f87) && sdNowUsec() < expire) {
                             sdSetF42(event, carry);
                         }
                     }
@@ -574,11 +819,6 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             if (__builtin_expect(!atomic_load_explicit(&gLearnedBothOk, memory_order_relaxed), 0)) {
                 sdLearnHardwareDevID(type, f87);
             }
-            if (__builtin_expect(tapId == 1 &&
-                                 atomic_load_explicit(&gHumanizeMouse, memory_order_relaxed) != 0 &&
-                                 isMouseButtonOrMoveType(type), 0)) {
-                sdRelayRecordRealCursor(CGEventGetLocation(event));
-            }
             uint32_t actBtns = atomic_load_explicit(&gActiveVHIDButtons, memory_order_relaxed);
             int      actKbd  = atomic_load_explicit(&gActiveVHIDKbdHeld, memory_order_relaxed);
             int64_t  carry   = atomic_load_explicit(&gCarryF42, memory_order_acquire);
@@ -586,11 +826,9 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                 uint64_t expire = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
                 uint64_t now = (carry != 0) ? sdNowUsec() : 0;
                 BOOL isKbdEv = isKeyboardEventType(type);
-                int64_t vhidKbd   = atomic_load_explicit(&gVHIDKbdDevID, memory_order_relaxed);
-                int64_t vhidMouse = atomic_load_explicit(&gVHIDMouseDevID, memory_order_relaxed);
                 BOOL isVHIDOrigin = isKbdEv
-                    ? (vhidKbd != 0 && f87 == vhidKbd)
-                    : (vhidMouse != 0 && f87 == vhidMouse);
+                    ? (sdVHIDMatchesKbdDevID(f87) != 0)
+                    : (sdVHIDMatchesMouseDevID(f87) != 0);
 
                 if ((tapId == 1 || tapId == 2) && isVHIDOrigin && carry != 0 && now < expire) {
                     sdSetF42(event, carry);
@@ -599,12 +837,12 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                 // Human physical input takeover immediately resets virtual HID state (tapId==1 only,
                 // and require known VHID device IDs so an unlearned/stale ID never self-aborts VHID).
                 if (tapId == 1 && !isVHIDOrigin && (actBtns != 0 || actKbd != 0)) {
-                    if (!isKbdEv && vhidMouse != 0 && actBtns != 0 &&
+                    if (!isKbdEv && sdVHIDHasMouseDevID() && actBtns != 0 &&
                         (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp ||
                          type == kCGEventRightMouseDown || type == kCGEventRightMouseUp ||
                          type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
                         sdRelayEnqueueResetAll();
-                    } else if (type == kCGEventKeyDown && vhidKbd != 0) {
+                    } else if (type == kCGEventKeyDown && sdVHIDHasKbdDevID()) {
                         uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
                         if (kc == 53) {
                             sdRelayEnqueueResetAll();
@@ -616,13 +854,39 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
             return event;
         }
 
-        // f42 tunnel exit: preserve through HID/Session, strip cleanly at AnnotatedSession tail
+        // Future macOS resilience: if a genuine VHID kernel event ever arrives with f45 != 1,
+        // normalize f45=1 and preserve the f42 tunnel instead of dropping f42 before Session taps.
         int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
-        if (carry != 0 && f42 == carry && f87 != 0 && f45 == 1) {
-            if (tapId != 3) return event;
-            sdClearOnlyF42(event);
-            *outCleanFastPath = 1;
-            return event;
+        if (f87 != 0 && f42 == 0 && f45 != 1) {
+            BOOL isVHIDDev = isKeyboardEventType(type)
+                ? (sdVHIDMatchesKbdDevID(f87) != 0)
+                : (sdVHIDMatchesMouseDevID(f87) != 0);
+            if (isVHIDDev) {
+                CGEventSetIntegerValueField(event, 45, 1);
+                if ((tapId == 1 || tapId == 2) && carry != 0 &&
+                    sdNowUsec() < atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire)) {
+                    sdSetF42(event, carry);
+                }
+                *outCleanFastPath = 1;
+                return event;
+            }
+        }
+
+        // f42 tunnel exit: preserve through HID/Session, strip cleanly at exit tap
+        if (f87 != 0 && f42 != 0 && f45 == 1) {
+            BOOL matchesCarry = (carry != 0 && f42 == carry);
+            BOOL isVHIDDev = isKeyboardEventType(type)
+                ? (sdVHIDMatchesKbdDevID(f87) != 0)
+                : (sdVHIDMatchesMouseDevID(f87) != 0);
+            if (matchesCarry || isVHIDDev) {
+                BOOL isExitTap = (type == kCGEventSystemDefined && sdMacOSExcludeSystemDefinedFromAnnotatedTap())
+                    ? (tapId == 2)
+                    : (tapId == 3);
+                if (!isExitTap) return event;
+                sdClearOnlyF42(event);
+                *outCleanFastPath = 1;
+                return event;
+            }
         }
 
         // Pre-spoofed f41==0 with missing f87: relay via Kernel Virtual HID (no Mode 1 fallback if offline)
@@ -645,7 +909,6 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                 return event;
             }
             if (!skipRelayForBgPid) {
-                if (isMouseButtonOrMoveType(type)) sdRelayNotifySyntheticMouseWarp();
                 SDRelayItem item;
                 BOOL isFinal = !shouldDeferNormalization(tapId, type, hasAnn);
                 int brc = buildRelayItemFromCGEvent(type, event, &item, isFinal);
@@ -705,7 +968,6 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         }
     }
 
-    if (isMouseButtonOrMoveType(type)) sdRelayNotifySyntheticMouseWarp();
     SDRelayItem item;
     BOOL isFinal = !shouldDeferNormalization(tapId, type, hasAnn);
     int buildRc = buildRelayItemFromCGEvent(type, event, &item, isFinal);
@@ -717,7 +979,10 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
                   (long long)f41, (int)type, (unsigned long long)CGEventGetIntegerValueField(event, 42));
         }
         int64_t srcF42 = CGEventGetIntegerValueField(event, 42);
-        if (srcF42 != 0) sdSetCarryF42(srcF42);
+        if (srcF42 != 0) {
+            sdSetCarryF42(srcF42);
+            sdScheduleTapOrderAuditIfDue();
+        }
         sdRelayEnqueue(&item);
         return NULL; // Drop synthetic event; emitted natively via kernel IOHID
     } else if (buildRc == -1) {
@@ -738,7 +1003,7 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
 static CGEventRef tapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     int cleanFastPath = 0;
     CGEventRef out = tapCallbackInner(proxy, type, event, refcon, &cleanFastPath);
-    const intptr_t tapId = (intptr_t)refcon;
+    const intptr_t tapId = (intptr_t)((uintptr_t)refcon & SD_TAP_ID_MASK);
     const BOOL isExitTap = (type == kCGEventSystemDefined && sdMacOSExcludeSystemDefinedFromAnnotatedTap())
         ? (tapId == 2)
         : (tapId == 3);
@@ -773,62 +1038,128 @@ static CGEventRef tapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     return out;
 }
 
+static CGEventRef moveSplitTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    (void)proxy;
+    uintptr_t rawRef = (uintptr_t)refcon;
+    intptr_t tapId = (intptr_t)(rawRef & SD_TAP_ID_MASK); // 4=SessionTail, 5=AnnotatedHead
+    uint64_t tapGen = (uint64_t)(rawRef >> 4);
+
+    if (__builtin_expect((tapId == 4 && tapGen != atomic_load_explicit(&gCurrentSesTailGen, memory_order_acquire)) ||
+                         (tapId == 5 && tapGen != atomic_load_explicit(&gCurrentAnnHeadGen, memory_order_acquire)), 0)) {
+        return event;
+    }
+
+    if (__builtin_expect(type == kCGEventTapDisabledByTimeout, 0)) {
+        int mode = atomic_load_explicit(&gInputMode, memory_order_relaxed);
+        sdLog("eventtap timeout disabled: tapId=%ld mode=%s -> re-enabling",
+              (long)tapId, sdInputModeKey(mode));
+        handleTapDisabled((int)tapId, "timeout");
+        return event;
+    }
+    if (__builtin_expect(type == kCGEventTapDisabledByUserInput, 0)) {
+        handleTapDisabled((int)tapId, "user-input");
+        return event;
+    }
+
+    if (__builtin_expect(!atomic_load_explicit(&gPrerequisitesReady, memory_order_relaxed) ||
+                         !atomic_load_explicit(&gTapReady, memory_order_relaxed) ||
+                         atomic_load_explicit(&gInputMode, memory_order_relaxed) != SDInputModeKarabinerVHID, 0)) {
+        return event;
+    }
+
+    if (tapId == 4) {
+        // Session tail: strip tunneled f42 after foreign pt=1 taps and before WindowServer
+        // clones background MouseMoved copies to inactive windows.
+        int64_t f42 = CGEventGetIntegerValueField(event, 42);
+        if (__builtin_expect(f42 == 0, 1)) return event;
+        int64_t f41 = CGEventGetIntegerValueField(event, 41);
+        if (__builtin_expect(f41 != 0, 0)) return event;
+        int64_t f87 = CGEventGetIntegerValueField(event, 87);
+        int64_t f45 = CGEventGetIntegerValueField(event, 45);
+        if (f87 != 0 && f45 == 1) {
+            int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
+            if ((carry != 0 && f42 == carry) || sdVHIDMatchesMouseDevID(f87)) {
+                sdClearOnlyF42(event);
+            }
+        }
+        return event;
+    }
+
+    // tapId == 5: AnnotatedSession head — re-stamp tunneled f42 onto genuine VHID mouse moves
+    // before foreign pt=2 monitors inspect them (physical mouse hot path = 1 atomic load).
+    int64_t carry = atomic_load_explicit(&gCarryF42, memory_order_acquire);
+    if (__builtin_expect(carry == 0, 1)) return event;
+    int64_t f41 = CGEventGetIntegerValueField(event, 41);
+    if (__builtin_expect(f41 != 0, 0)) return event;
+    int64_t f42 = CGEventGetIntegerValueField(event, 42);
+    if (f42 != 0) return event;
+    int64_t f87 = CGEventGetIntegerValueField(event, 87);
+    if (f87 != 0 && sdVHIDMatchesMouseDevID(f87)) {
+        uint64_t expire = atomic_load_explicit(&gCarryF42ExpireUsec, memory_order_acquire);
+        if (sdNowUsec() < expire) {
+            int64_t f45 = CGEventGetIntegerValueField(event, 45);
+            if (f45 != 1) {
+                CGEventSetIntegerValueField(event, 45, 1);
+            }
+            sdSetF42(event, carry);
+        }
+    }
+    return event;
+}
+
 static void *eventTapThread(void *arg) {
     (void)arg;
     sdElevateRealtimeThread(5.0, 0.25, 1.0);
 
-    const CGEventMask mask =
-        CGEventMaskBit(kCGEventMouseMoved)         |
-        CGEventMaskBit(kCGEventLeftMouseDown)      |
-        CGEventMaskBit(kCGEventLeftMouseUp)        |
-        CGEventMaskBit(kCGEventRightMouseDown)     |
-        CGEventMaskBit(kCGEventRightMouseUp)       |
-        CGEventMaskBit(kCGEventOtherMouseDown)     |
-        CGEventMaskBit(kCGEventOtherMouseUp)       |
-        CGEventMaskBit(kCGEventLeftMouseDragged)   |
-        CGEventMaskBit(kCGEventRightMouseDragged)  |
-        CGEventMaskBit(kCGEventOtherMouseDragged)  |
-        CGEventMaskBit(kCGEventScrollWheel)        |
-        CGEventMaskBit(kCGEventKeyDown)            |
-        CGEventMaskBit(kCGEventKeyUp)              |
-        CGEventMaskBit(kCGEventFlagsChanged)       |
-        CGEventMaskBit(kCGEventSystemDefined);
-
-    const CGEventMask annotatedMask = sdMacOSExcludeSystemDefinedFromAnnotatedTap()
-        ? (mask & ~CGEventMaskBit(kCGEventSystemDefined))
-        : mask;
+    const CGEventMask mask = kSDTapBaseMask;
+    const CGEventMask moveSplitMask = kSDTapMoveSplitMask;
+    const CGEventMask annotatedMask = sdAnnotatedTapMask();
 
     while (1) {
         atomic_store_explicit(&gTapInvalidated, 0, memory_order_release);
-        CFMachPortRef tHID = CGEventTapCreate(kCGHIDEventTap,
-                                              kCGHeadInsertEventTap,
-                                              kCGEventTapOptionDefault,
-                                              mask, tapCallback, (void *)1);
-        CFMachPortRef tSes = CGEventTapCreate(kCGSessionEventTap,
-                                              kCGHeadInsertEventTap,
-                                              kCGEventTapOptionDefault,
-                                              mask, tapCallback, (void *)2);
-        CFMachPortRef tAnn = CGEventTapCreate(kCGAnnotatedSessionEventTap,
-                                              kCGTailAppendEventTap,
-                                              kCGEventTapOptionDefault,
-                                              annotatedMask, tapCallback, (void *)3);
+        uint64_t initHIDGen     = atomic_fetch_add_explicit(&gCurrentHIDGen, 1, memory_order_acq_rel) + 1;
+        uint64_t initSesTailGen = atomic_fetch_add_explicit(&gCurrentSesTailGen, 1, memory_order_acq_rel) + 1;
+        uint64_t initAnnHeadGen = atomic_fetch_add_explicit(&gCurrentAnnHeadGen, 1, memory_order_acq_rel) + 1;
+        uint64_t initAnnGen     = atomic_fetch_add_explicit(&gCurrentAnnGen, 1, memory_order_acq_rel) + 1;
+        CFMachPortRef tHID     = CGEventTapCreate(kCGHIDEventTap,
+                                                  kCGHeadInsertEventTap,
+                                                  kCGEventTapOptionDefault,
+                                                  mask, tapCallback, SD_TAP_REFCON(1, initHIDGen));
+        CFMachPortRef tSes     = CGEventTapCreate(kCGSessionEventTap,
+                                                  kCGHeadInsertEventTap,
+                                                  kCGEventTapOptionDefault,
+                                                  mask, tapCallback, SD_TAP_REFCON(2, 0));
+        CFMachPortRef tSesTail = CGEventTapCreate(kCGSessionEventTap,
+                                                  kCGTailAppendEventTap,
+                                                  kCGEventTapOptionDefault,
+                                                  moveSplitMask, moveSplitTapCallback, SD_TAP_REFCON(4, initSesTailGen));
+        CFMachPortRef tAnnHead = CGEventTapCreate(kCGAnnotatedSessionEventTap,
+                                                  kCGHeadInsertEventTap,
+                                                  kCGEventTapOptionDefault,
+                                                  moveSplitMask, moveSplitTapCallback, SD_TAP_REFCON(5, initAnnHeadGen));
+        CFMachPortRef tAnn     = CGEventTapCreate(kCGAnnotatedSessionEventTap,
+                                                  kCGTailAppendEventTap,
+                                                  kCGEventTapOptionDefault,
+                                                  annotatedMask, tapCallback, SD_TAP_REFCON(3, initAnnGen));
 
-        // Ready invariant ("宁可不开，绝不错杀"): require all 3 taps as a complete set.
-        if (!(tHID && tSes && tAnn)) {
+        // Ready invariant ("宁可不开，绝不错杀"): require all 5 taps as a complete set.
+        if (!(tHID && tSes && tSesTail && tAnnHead && tAnn)) {
             static int failLogs = 0;
             if (failLogs++ < 5 || (failLogs % 30) == 0) {
-                sdLog("eventtap create incomplete (hid=%d session=%d annotated=%d, AXTrusted=%d): releasing partial taps, retry in 1s",
-                      tHID ? 1 : 0, tSes ? 1 : 0, tAnn ? 1 : 0,
+                sdLog("eventtap create incomplete (hid=%d session=%d sesTail=%d annHead=%d annotated=%d, AXTrusted=%d): releasing partial taps, retry in 1s",
+                      tHID ? 1 : 0, tSes ? 1 : 0, tSesTail ? 1 : 0, tAnnHead ? 1 : 0, tAnn ? 1 : 0,
                       AXIsProcessTrusted() ? 1 : 0);
             }
             releaseTapPort(tHID);
             releaseTapPort(tSes);
+            releaseTapPort(tSesTail);
+            releaseTapPort(tAnnHead);
             releaseTapPort(tAnn);
             pthread_mutex_lock(&gTapStateLock);
             atomic_store(&gTapReady, 0);
             atomic_store(&gTapLevel, 0);
             atomic_store(&gHasAnnotatedTap, 0);
-            gTapHID = gTapSession = gTapAnnotated = NULL;
+            gTapHID = gTapSession = gTapSessionTail = gTapAnnotatedHead = gTapAnnotated = NULL;
             gTapRunLoop = NULL;
             pthread_mutex_unlock(&gTapStateLock);
             sleep(1);
@@ -836,27 +1167,39 @@ static void *eventTapThread(void *arg) {
         }
 
         CFRunLoopRef rl = CFRunLoopGetCurrent();
-        CFRunLoopSourceRef sHID = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tHID, 0);
-        CFRunLoopSourceRef sSes = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tSes, 0);
-        CFRunLoopSourceRef sAnn = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tAnn, 0);
-        if (!(sHID && sSes && sAnn)) {
+        CFRunLoopSourceRef sHID     = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tHID, 0);
+        CFRunLoopSourceRef sSes     = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tSes, 0);
+        CFRunLoopSourceRef sSesTail = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tSesTail, 0);
+        CFRunLoopSourceRef sAnnHead = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tAnnHead, 0);
+        CFRunLoopSourceRef sAnn     = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tAnn, 0);
+        CFRunLoopSourceContext wakeCtx;
+        memset(&wakeCtx, 0, sizeof(wakeCtx));
+        wakeCtx.perform = reseatWakePerform;
+        CFRunLoopSourceRef sWake = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &wakeCtx);
+        if (!(sHID && sSes && sSesTail && sAnnHead && sAnn && sWake)) {
             static int srcFailLogs = 0;
             if (srcFailLogs++ < 5 || (srcFailLogs % 30) == 0) {
-                sdLog("eventtap runloop source create incomplete (hid=%d session=%d annotated=%d): releasing, retry in 1s",
-                      sHID ? 1 : 0, sSes ? 1 : 0, sAnn ? 1 : 0);
+                sdLog("eventtap runloop source create incomplete (hid=%d session=%d sesTail=%d annHead=%d annotated=%d wake=%d): releasing, retry in 1s",
+                      sHID ? 1 : 0, sSes ? 1 : 0, sSesTail ? 1 : 0, sAnnHead ? 1 : 0, sAnn ? 1 : 0, sWake ? 1 : 0);
             }
-            if (sHID) CFRelease(sHID);
-            if (sSes) CFRelease(sSes);
-            if (sAnn) CFRelease(sAnn);
+            if (sHID)     CFRelease(sHID);
+            if (sSes)     CFRelease(sSes);
+            if (sSesTail) CFRelease(sSesTail);
+            if (sAnnHead) CFRelease(sAnnHead);
+            if (sAnn)     CFRelease(sAnn);
+            if (sWake)    CFRelease(sWake);
             releaseTapPort(tHID);
             releaseTapPort(tSes);
+            releaseTapPort(tSesTail);
+            releaseTapPort(tAnnHead);
             releaseTapPort(tAnn);
             pthread_mutex_lock(&gTapStateLock);
             atomic_store(&gTapReady, 0);
             atomic_store(&gTapLevel, 0);
             atomic_store(&gHasAnnotatedTap, 0);
-            gTapHID = gTapSession = gTapAnnotated = NULL;
+            gTapHID = gTapSession = gTapSessionTail = gTapAnnotatedHead = gTapAnnotated = NULL;
             gTapRunLoop = NULL;
+            gTapReseatWakeSrc = NULL;
             pthread_mutex_unlock(&gTapStateLock);
             sleep(1);
             continue;
@@ -868,33 +1211,190 @@ static void *eventTapThread(void *arg) {
             sdLog("eventtap invalidated during rebuild; discarding and retrying");
             CFRelease(sHID);
             CFRelease(sSes);
+            CFRelease(sSesTail);
+            CFRelease(sAnnHead);
             CFRelease(sAnn);
+            CFRelease(sWake);
             releaseTapPort(tHID);
             releaseTapPort(tSes);
+            releaseTapPort(tSesTail);
+            releaseTapPort(tAnnHead);
             releaseTapPort(tAnn);
             continue;
         }
-        gTapHID        = tHID;
-        gTapSession    = tSes;
-        gTapAnnotated  = tAnn;
-        gTapRunLoop    = rl;
+        gTapHID           = tHID;
+        gTapSession       = tSes;
+        gTapSessionTail   = tSesTail;
+        gTapAnnotatedHead = tAnnHead;
+        gTapAnnotated     = tAnn;
+        gTapRunLoop       = rl;
+        gTapReseatWakeSrc = sWake;
         atomic_store(&gHasAnnotatedTap, 1);
         atomic_store(&gTapLevel, 4);
         CFRunLoopAddSource(rl, sHID, kCFRunLoopCommonModes);
         CFRunLoopAddSource(rl, sSes, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, sSesTail, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, sAnnHead, kCFRunLoopCommonModes);
         CFRunLoopAddSource(rl, sAnn, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, sWake, kCFRunLoopCommonModes);
 
         int curMode = atomic_load(&gInputMode);
         syncTapEnableLocked(curMode);
         atomic_store(&gTapReady, 1);
         pthread_mutex_unlock(&gTapStateLock);
 
-        sdLog("eventtap READY (vhid-rt hid=1 session=1 annotated=1, sysDefOnSession=%d, mode=%s, prereq=%d), AXTrusted=%d",
+        sdLog("eventtap READY (vhid-rt hid=1 session=1 sesTail=1 annHead=1 annotated=1, sysDefOnSession=%d, mode=%s, prereq=%d), AXTrusted=%d",
               sdMacOSExcludeSystemDefinedFromAnnotatedTap() ? 1 : 0,
               sdInputModeKey(curMode), atomic_load(&gPrerequisitesReady), AXIsProcessTrusted() ? 1 : 0);
 
         while (!atomic_load_explicit(&gTapInvalidated, memory_order_acquire)) {
             (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+            int reseat = atomic_exchange_explicit(&gTapReseatFlags, 0, memory_order_acq_rel);
+            if (reseat != 0) {
+                uint64_t swapStart = sdNowUsec();
+                if (reseat & SD_RESEAT_HID) {
+                    uint64_t nextGen = atomic_load_explicit(&gCurrentHIDGen, memory_order_relaxed) + 1;
+                    CFMachPortRef nHID = CGEventTapCreate(kCGHIDEventTap,
+                                                          kCGHeadInsertEventTap,
+                                                          kCGEventTapOptionDefault,
+                                                          mask, tapCallback, SD_TAP_REFCON(1, nextGen));
+                    CFRunLoopSourceRef nSrc = nHID ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, nHID, 0) : NULL;
+                    if (nHID && nSrc) {
+                        pthread_mutex_lock(&gTapStateLock);
+                        CFRunLoopAddSource(rl, nSrc, kCFRunLoopCommonModes);
+                        int m = atomic_load(&gInputMode);
+                        // Flip active generation BEFORE enabling nHID / disabling tHID so
+                        // old tHID immediately becomes a no-op with zero double-relay window.
+                        atomic_store_explicit(&gCurrentHIDGen, nextGen, memory_order_release);
+                        CGEventTapEnable(nHID, sdTapShouldBeActive(m) ? true : false);
+                        CGEventTapEnable(tHID, false);
+                        gTapHID = nHID;
+                        pthread_mutex_unlock(&gTapStateLock);
+
+                        CFRunLoopRemoveSource(rl, sHID, kCFRunLoopCommonModes);
+                        CFRelease(sHID);
+                        releaseTapPort(tHID);
+                        tHID = nHID;
+                        sHID = nSrc;
+                        double elapsedMs = (double)(sdNowUsec() - swapStart) / 1000.0;
+                        unsigned long long c = atomic_fetch_add_explicit(&gReseatHIDCount, 1, memory_order_relaxed) + 1;
+                        if (c <= 20 || (c % 50) == 0 || elapsedMs > 20.0) {
+                            sdLog("eventtap re-seated HID tap to true head (#%llu, %.1fms)", c, elapsedMs);
+                        }
+                    } else {
+                        if (nSrc) CFRelease(nSrc);
+                        releaseTapPort(nHID);
+                    }
+                }
+                if (reseat & SD_RESEAT_SES_TAIL) {
+                    uint64_t sesStart = sdNowUsec();
+                    uint64_t nextGen = atomic_load_explicit(&gCurrentSesTailGen, memory_order_relaxed) + 1;
+                    CFMachPortRef nSesTail = CGEventTapCreate(kCGSessionEventTap,
+                                                              kCGTailAppendEventTap,
+                                                              kCGEventTapOptionDefault,
+                                                              moveSplitMask, moveSplitTapCallback, SD_TAP_REFCON(4, nextGen));
+                    CFRunLoopSourceRef nSrc = nSesTail ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, nSesTail, 0) : NULL;
+                    if (nSesTail && nSrc) {
+                        pthread_mutex_lock(&gTapStateLock);
+                        CFRunLoopAddSource(rl, nSrc, kCFRunLoopCommonModes);
+                        int m = atomic_load(&gInputMode);
+                        atomic_store_explicit(&gCurrentSesTailGen, nextGen, memory_order_release);
+                        CGEventTapEnable(nSesTail, sdTapShouldBeActive(m) ? true : false);
+                        CGEventTapEnable(tSesTail, false);
+                        gTapSessionTail = nSesTail;
+                        pthread_mutex_unlock(&gTapStateLock);
+
+                        CFRunLoopRemoveSource(rl, sSesTail, kCFRunLoopCommonModes);
+                        CFRelease(sSesTail);
+                        releaseTapPort(tSesTail);
+                        tSesTail = nSesTail;
+                        sSesTail = nSrc;
+                        double elapsedMs = (double)(sdNowUsec() - sesStart) / 1000.0;
+                        unsigned long long c = atomic_fetch_add_explicit(&gReseatSesTailCount, 1, memory_order_relaxed) + 1;
+                        if (c <= 20 || (c % 50) == 0 || elapsedMs > 20.0) {
+                            sdLog("eventtap re-seated SessionTail tap to true tail (#%llu, %.1fms)", c, elapsedMs);
+                        }
+                    } else {
+                        if (nSrc) CFRelease(nSrc);
+                        releaseTapPort(nSesTail);
+                    }
+                }
+                if (reseat & SD_RESEAT_ANN_HEAD) {
+                    uint64_t ahStart = sdNowUsec();
+                    uint64_t nextGen = atomic_load_explicit(&gCurrentAnnHeadGen, memory_order_relaxed) + 1;
+                    CFMachPortRef nAnnHead = CGEventTapCreate(kCGAnnotatedSessionEventTap,
+                                                              kCGHeadInsertEventTap,
+                                                              kCGEventTapOptionDefault,
+                                                              moveSplitMask, moveSplitTapCallback, SD_TAP_REFCON(5, nextGen));
+                    CFRunLoopSourceRef nSrc = nAnnHead ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, nAnnHead, 0) : NULL;
+                    if (nAnnHead && nSrc) {
+                        pthread_mutex_lock(&gTapStateLock);
+                        CFRunLoopAddSource(rl, nSrc, kCFRunLoopCommonModes);
+                        int m = atomic_load(&gInputMode);
+                        atomic_store_explicit(&gCurrentAnnHeadGen, nextGen, memory_order_release);
+                        CGEventTapEnable(nAnnHead, sdTapShouldBeActive(m) ? true : false);
+                        CGEventTapEnable(tAnnHead, false);
+                        gTapAnnotatedHead = nAnnHead;
+                        pthread_mutex_unlock(&gTapStateLock);
+
+                        CFRunLoopRemoveSource(rl, sAnnHead, kCFRunLoopCommonModes);
+                        CFRelease(sAnnHead);
+                        releaseTapPort(tAnnHead);
+                        tAnnHead = nAnnHead;
+                        sAnnHead = nSrc;
+                        double elapsedMs = (double)(sdNowUsec() - ahStart) / 1000.0;
+                        unsigned long long c = atomic_fetch_add_explicit(&gReseatAnnHeadCount, 1, memory_order_relaxed) + 1;
+                        if (c <= 20 || (c % 50) == 0 || elapsedMs > 20.0) {
+                            sdLog("eventtap re-seated AnnotatedHead tap to true head (#%llu, %.1fms)", c, elapsedMs);
+                        }
+                    } else {
+                        if (nSrc) CFRelease(nSrc);
+                        releaseTapPort(nAnnHead);
+                    }
+                }
+                if (reseat & SD_RESEAT_ANNOTATED) {
+                    uint64_t annStart = sdNowUsec();
+                    uint64_t nextGen = atomic_load_explicit(&gCurrentAnnGen, memory_order_relaxed) + 1;
+                    CFMachPortRef nAnn = CGEventTapCreate(kCGAnnotatedSessionEventTap,
+                                                          kCGTailAppendEventTap,
+                                                          kCGEventTapOptionDefault,
+                                                          annotatedMask, tapCallback, SD_TAP_REFCON(3, nextGen));
+                    CFRunLoopSourceRef nSrc = nAnn ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, nAnn, 0) : NULL;
+                    if (nAnn && nSrc) {
+                        pthread_mutex_lock(&gTapStateLock);
+                        CFRunLoopAddSource(rl, nSrc, kCFRunLoopCommonModes);
+                        int m = atomic_load(&gInputMode);
+                        // Retire old tAnn atomically via generation flip + immediate disable so
+                        // old tAnn can NEVER strip f42 ahead of a newly registered upstream monitor.
+                        atomic_store_explicit(&gCurrentAnnGen, nextGen, memory_order_release);
+                        CGEventTapEnable(nAnn, sdTapShouldBeActive(m) ? true : false);
+                        CGEventTapEnable(tAnn, false);
+                        gTapAnnotated = nAnn;
+                        pthread_mutex_unlock(&gTapStateLock);
+
+                        CFRunLoopRemoveSource(rl, sAnn, kCFRunLoopCommonModes);
+                        CFRelease(sAnn);
+                        releaseTapPort(tAnn);
+                        tAnn = nAnn;
+                        sAnn = nSrc;
+                        double elapsedMs = (double)(sdNowUsec() - annStart) / 1000.0;
+                        unsigned long long c = atomic_fetch_add_explicit(&gReseatAnnCount, 1, memory_order_relaxed) + 1;
+                        if (c <= 20 || (c % 50) == 0 || elapsedMs > 20.0) {
+                            sdLog("eventtap re-seated AnnotatedSession tap to true tail (#%llu, %.1fms)", c, elapsedMs);
+                        }
+                    } else {
+                        if (nSrc) CFRelease(nSrc);
+                        releaseTapPort(nAnn);
+                    }
+                }
+                pthread_mutex_lock(&gReseatSyncLock);
+                gTapReseatDoneGen++;
+                if (atomic_load_explicit(&gTapReseatFlags, memory_order_acquire) == 0) {
+                    gTapReseatInFlight = 0;
+                }
+                pthread_cond_broadcast(&gReseatSyncCond);
+                pthread_mutex_unlock(&gReseatSyncLock);
+            }
         }
         sdLog("eventtap runloop exited, retrying");
 
@@ -902,18 +1402,34 @@ static void *eventTapThread(void *arg) {
         atomic_store(&gTapReady, 0);
         atomic_store(&gTapLevel, 0);
         atomic_store(&gHasAnnotatedTap, 0);
-        gTapHID = gTapSession = gTapAnnotated = NULL;
+        gTapHID = gTapSession = gTapSessionTail = gTapAnnotatedHead = gTapAnnotated = NULL;
         gTapRunLoop = NULL;
+        gTapReseatWakeSrc = NULL;
         pthread_mutex_unlock(&gTapStateLock);
+
+        pthread_mutex_lock(&gReseatSyncLock);
+        gTapReseatInFlight = 0;
+        gTapReseatDoneGen++;
+        pthread_cond_broadcast(&gReseatSyncCond);
+        pthread_mutex_unlock(&gReseatSyncLock);
 
         CFRunLoopRemoveSource(rl, sHID, kCFRunLoopCommonModes);
         CFRunLoopRemoveSource(rl, sSes, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, sSesTail, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, sAnnHead, kCFRunLoopCommonModes);
         CFRunLoopRemoveSource(rl, sAnn, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, sWake, kCFRunLoopCommonModes);
+        CFRunLoopSourceInvalidate(sWake);
         CFRelease(sHID);
         CFRelease(sSes);
+        CFRelease(sSesTail);
+        CFRelease(sAnnHead);
         CFRelease(sAnn);
+        CFRelease(sWake);
         releaseTapPort(tHID);
         releaseTapPort(tSes);
+        releaseTapPort(tSesTail);
+        releaseTapPort(tAnnHead);
         releaseTapPort(tAnn);
     }
     return NULL;

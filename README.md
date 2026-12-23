@@ -38,7 +38,7 @@
   - 应用日志：`~/Library/Logs/<uuid>/<uuid>.log`（`0700` / `0600`）
   - 系统支持目录、LaunchDaemon 与守护进程日志：安装期全 UUID 随机化
 - **Swift (SwiftUI) + OC/C 混编架构**：原生 SwiftUI 状态栏极简面板 + 紧贴系统设置边框的「拖拽即授权」引导小窗，底层保持零开销 `-O3` C/OC 实时引擎。
-- **独立双开关 & 三态图标 & 实验性拟人轨迹**：权限就绪后可独立开关 **防截屏窗口镜像** 与 **内核虚拟 HID**，状态栏小飞机同步呈现三态（0 空心 / 1 半黑 / 2 全黑），右键保留单一「**全部开启 / 全部暂停**」总控；`⋯ → 实验性功能` 内提供独立可开关的 **[实验性] 拟人鼠标轨迹**（贝塞尔弧线 · 微抖动 · 自然过冲，默认关闭）；全程遵循「**宁可不开，绝不错杀**」原则（不拦截系统音量/亮度键、不卡第三方输入法修饰键）。
+- **独立双开关与三态图标** — 权限就绪后可独立开关 **防截屏窗口镜像** 与 **内核虚拟 HID**，状态栏小飞机同步呈现三态（0 空心 / 1 半黑 / 2 全黑），右键保留单一「**全部开启 / 全部暂停**」总控。全程遵循「**宁可不开，绝不错杀**」原则（不拦截系统音量/亮度键、不卡第三方输入法修饰键）。
 - **内置状态联动测试面板**：点底栏「**测试**」直接打开内置独立测试窗口（免额外下载、免额外授权），运行中按钮自动切换为「**关闭测试**」且与主程序生命周期强绑定；默认开启防截屏，实时捕获点击来源软件名 / PID 与 `f41 / f87 / f42 / f45`。
 - **供应链与本地通信加固**：本地 Control / Bridge Socket 均采用 `0600` + `getpeereid` 同用户 UID 鉴权；离线内置驱动 `.pkg` 强制校验固定 **SHA-256 + Apple 公证 Team ID**；卸载按安装清单保留用户原有的独立版 Karabiner 不误删。
 - **集中式 macOS 版本兼容管理**：针对 macOS 13–14 与 15+（含 15.8 / 26+）的抓帧选项（`0x4` / `0x5`）及系统快捷键差异统一收口管理，详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -60,7 +60,7 @@
 
 ## 快速使用
 
-1. 前往 [Releases](https://github.com/tu95/Skypro/releases) 下载 **`Skypro-v0.0.4-macOS-arm64.zip`**，解压后拖入 `/Applications`。
+1. 前往 [Releases](https://github.com/tu95/Skypro/releases) 下载 **`Skypro-v0.0.5-macOS-arm64.zip`**，解压后拖入 `/Applications`。
 2. 打开 `Skypro.app`，按提示授予**屏幕录制**与**辅助功能**权限，并点击「**一键安装**」内核虚拟 HID 驱动。
 3. 在「**系统设置 → 通用 → 登录项与扩展 → 驱动程序扩展**」中启用驱动扩展即自动解锁；点击面板底栏「**测试**」即可亲自对比防截屏与虚拟 HID 效果。
 
@@ -85,8 +85,15 @@ sudo /Applications/Skypro.app/Contents/Resources/uninstall_vhid.sh
 ```bash
 ./build.sh        # 编译一体化 Skypro.app（含内置测试面板）与 SkyproHIDBridge
 make test         # 键位映射、Karabiner v9 回环、随机 Socket 与事件分类器单元测试
+make test-ui      # 在 macOS 图形会话中离屏测试日志窗口，不发送键鼠事件
+make pointer-check # 在运行中的 Skypro 上分别统计虚拟 HID 开关两种状态的鼠标移动延迟
+make pointer-check POINTER_MODE=vhid # 只测已开启的虚拟 HID，无需切换
 make e2e          # 32 项实机端到端测试（先在 Skypro 面板点「测试」打开测试窗口）
 ```
+
+`make test-ui` 用 1,200 条测试记录检查日志顺序、颜色、自动滚动和文件完整性，再验证选区、暂停滚动时的 3,000 条上限和清空行为。输出时间只衡量测试窗口的日志处理，不能用来推算鼠标延迟或屏幕帧率。
+
+`make pointer-check` 需要终端已有输入监控权限。保持镜像配置不变，手动切换虚拟 HID，分别在桌面上连续移动鼠标。工具只读取移动事件的时间戳和应用状态，不记录坐标或更改开关。两组各收到 300 个样本或经过 90 秒后停止。结果衡量事件从时间戳到系统监听回调的耗时，不包含屏幕显示延迟。
 
 ---
 
@@ -107,6 +114,7 @@ make e2e          # 32 项实机端到端测试（先在 Skypro 面板点「测�
 - [@Astro0701](https://github.com/Astro0701) — macOS 15+ 防截屏抓帧修复、IPC/Socket 权限加固与核心状态机稳定性（PR #4）
 - [@hnzqcxy](https://github.com/hnzqcxy)（Zoss）— 恢复 macOS 音量键与亮度键系统响应（PR #8）
 - [@yishu-ziyu](https://github.com/yishu-ziyu)（yishu）— 跳过标准输入法进程合成事件，避免虚拟键盘卡修饰键（PR #9）
+- [@wmc837911722-del](https://github.com/wmc837911722-del) — 菜单栏面板版本比较、系统语言缓存与几何定位性能优化方案（Issue #13, PR #14）
 
 ---
 
