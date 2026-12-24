@@ -60,6 +60,7 @@ swiftc -O -whole-module-optimization -swift-version 5 \
   src/ui/Localization.swift \
   src/ui/PanelGeometry.swift \
   src/ui/PermissionDockHelper.swift \
+  src/ui/ReleaseUpdater.swift \
   src/ui/SkyProViewModel.swift \
   src/ui/SkyProViews.swift \
   src/ui/SkyProAppDelegate.swift \

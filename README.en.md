@@ -60,7 +60,7 @@
 
 ## Quick Start
 
-1. Download **`Skypro-v0.0.5-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
+1. Download **`Skypro-v0.0.6-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
 2. Launch `Skypro.app`, grant **Screen Recording** & **Accessibility**, and click **Install** for the Kernel Virtual HID driver.
 3. Approve the driver in **System Settings → General → Login Items & Extensions → Driver Extensions**, then click **Test** in the panel to verify anti-screenshot and kernel HID before/after yourself.
 

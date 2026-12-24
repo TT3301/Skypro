@@ -40,6 +40,12 @@ test: build
 			-o .build/test_$$name; \
 		.build/test_$$name; \
 	done
+	/usr/bin/swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors \
+		-parse-as-library -target arm64-apple-macos13.0 -module-cache-path .build/modcache \
+		-framework AppKit -framework CryptoKit \
+		src/ui/Localization.swift src/ui/ReleaseUpdater.swift tests/test_release_updater.swift \
+		-o .build/test_release_updater
+	.build/test_release_updater
 
 # Offscreen AppKit test. Requires a GUI session, no input permissions.
 test-ui:

@@ -136,7 +136,7 @@ final class L10n: ObservableObject {
 enum AppVersion {
     static var current: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.5"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.0.6"
     }
 
     // Only borrow UTF-8 storage inside withUTF8. Non-ASCII tags need Swift's

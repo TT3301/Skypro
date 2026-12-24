@@ -41,7 +41,7 @@ void sdCoreBootstrap(void) {
     BOOL allReady = (!forceLocked && sr && ax && vhidReady);
     sdSyncPrerequisitesState(allReady);
 
-    sdLog("Skypro v0.0.5 launched (pid=%d, %s, screenRec=%d, AX=%d, vhidReady=%d)",
+    sdLog("Skypro v0.0.6 launched (pid=%d, %s, screenRec=%d, AX=%d, vhidReady=%d)",
           (int)getpid(), sdMacOSCompatSummary(), sr, ax, vhidReady);
 
     sdInitSkyLight();
@@ -53,7 +53,7 @@ void sdCoreBootstrap(void) {
 }
 
 void sdCoreShutdown(void) {
-    sdLog("Skypro v0.0.5 terminating");
+    sdLog("Skypro v0.0.6 terminating");
     sdMirrorClearAllOnMain();
     sdVHIDSendReset();
     sdCleanupControlSocket();

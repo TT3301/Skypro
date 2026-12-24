@@ -28,9 +28,12 @@ final class SkyProViewModel: ObservableObject {
     @Published var isDriverBusy = false
     @Published var isTestLabRunning = false
     @Published var toastMessage: String?
+    @Published var toastTriggersUpdate = false
 
     @Published var availableUpdateVersion: String?
     @Published var availableUpdateURL: URL?
+    @Published var availableUpdateAsset: ReleaseAsset?
+    @Published var updateDownloadState: UpdateDownloadState = .idle
     @Published var isCheckingUpdates = false
     @Published var autoCheckUpdates: Bool = {
         let ud = UserDefaults.standard
@@ -39,12 +42,14 @@ final class SkyProViewModel: ObservableObject {
     }()
 
     var onSnapshotUpdated: ((SkyProViewModel) -> Void)?
+    var onUpdateReadyToPresent: (() -> Void)?
 
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
     private var isWindowVisible = true
     private var toastClearTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
     private var testerLaunchObserver: NSObjectProtocol?
     private var testerTerminateObserver: NSObjectProtocol?
     private var didAutoCheckUpdates = false
@@ -71,6 +76,8 @@ final class SkyProViewModel: ObservableObject {
         currentPollInterval = 0
         toastClearTask?.cancel()
         updateTask?.cancel()
+        downloadTask?.cancel()
+        downloadTask = nil
         removeTestLabObservers()
         closeTestLab(silent: true)
         PermissionDockController.shared.dismiss()
@@ -208,15 +215,7 @@ final class SkyProViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Lightweight GitHub Release Update Checker
-
-    nonisolated private static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/tu95/Skypro/releases/latest")!
-    nonisolated private static let releasesFallbackURL = URL(string: "https://github.com/tu95/Skypro/releases/latest")!
-
-    private struct GitHubReleasePayload: Decodable {
-        let tag_name: String
-        let html_url: String?
-    }
+    // MARK: - Built-In GitHub Release Checker & Multi-Threaded Downloader
 
     private func scheduleAutoUpdateCheckIfNeeded() {
         guard !didAutoCheckUpdates, autoCheckUpdates else { return }
@@ -257,20 +256,22 @@ final class SkyProViewModel: ObservableObject {
                 self.isCheckingUpdates = false
 
                 switch result {
-                case .updateAvailable(let latestVer, let url):
-                    let changed = (self.availableUpdateVersion != latestVer)
-                    self.availableUpdateVersion = latestVer
-                    self.availableUpdateURL = url
+                case .updateAvailable(let asset):
+                    let changed = (self.availableUpdateVersion != asset.version)
+                    self.availableUpdateVersion = asset.version
+                    self.availableUpdateURL = asset.releasePageURL
+                    self.availableUpdateAsset = asset
                     if changed {
                         self.onSnapshotUpdated?(self)
                     }
-                    sdCoreLogMessage("update available: v\(latestVer) (current v\(curVer))")
+                    sdCoreLogMessage("update available: v\(asset.version) (current v\(curVer), asset=\(asset.fileName), size=\(asset.expectedSize))")
                     if userInitiated {
-                        self.presentUpdateAlert(version: latestVer, url: url)
+                        self.presentUpdateAlert(asset: asset)
                     } else {
                         self.showToast(
-                            self.l10n.s("发现新版本 v\(latestVer)，点击顶部更新", "Update available: v\(latestVer)"),
-                            duration: 6.0
+                            self.l10n.s("发现 v\(asset.version)，点此下载", "v\(asset.version) available — download"),
+                            duration: 5.0,
+                            triggersUpdate: true
                         )
                     }
 
@@ -278,6 +279,7 @@ final class SkyProViewModel: ObservableObject {
                     if self.availableUpdateVersion != nil {
                         self.availableUpdateVersion = nil
                         self.availableUpdateURL = nil
+                        self.availableUpdateAsset = nil
                         self.onSnapshotUpdated?(self)
                     }
                     if userInitiated {
@@ -298,29 +300,193 @@ final class SkyProViewModel: ObservableObject {
         }
     }
 
+    var isInstallingUpdate: Bool {
+        if case .installing = updateDownloadState { return true }
+        return false
+    }
+
     func openUpdateDownloadPage() {
-        let target = availableUpdateURL ?? Self.releasesFallbackURL
+        let target = availableUpdateURL ?? ReleaseUpdater.releasesFallbackURL
         NSWorkspace.shared.open(target)
     }
 
-    private func presentUpdateAlert(version: String, url: URL) {
+    func startUpdateDownload() {
+        switch updateDownloadState {
+        case .downloading, .verifying, .installing:
+            return
+        case .downloaded:
+            installDownloadedUpdate()
+            return
+        case .idle, .failed:
+            break
+        }
+
+        guard let asset = availableUpdateAsset else {
+            checkForUpdates(userInitiated: true)
+            return
+        }
+
+        guard asset.expectedSize > 0,
+              ReleaseUpdater.isAllowedAssetDownloadURL(asset.downloadURL) else {
+            openUpdateDownloadPage()
+            return
+        }
+
+        let ver = asset.version
+        let initProgress = UpdateDownloadProgress(
+            bytesReceived: 0,
+            totalBytes: asset.expectedSize,
+            bytesPerSecond: 0,
+            activeThreads: ReleaseUpdater.defaultWorkerCount
+        )
+        setUpdateDownloadState(.downloading(version: ver, progress: initProgress))
+        sdCoreLogMessage("starting multi-threaded update download: v\(ver) url=\(asset.downloadURL.absoluteString) size=\(asset.expectedSize)")
+
+        downloadTask?.cancel()
+        downloadTask = Task { [weak self] in
+            let vmRef = self
+            do {
+                let (zipURL, shaVerified) = try await ReleaseUpdater.downloadAsset(
+                    asset,
+                    onProgress: { [weak vmRef] progress in
+                        Task { @MainActor in
+                            guard let vm = vmRef else { return }
+                            if case .downloading(let activeVer, _) = vm.updateDownloadState, activeVer == ver {
+                                vm.updateDownloadState = .downloading(version: ver, progress: progress)
+                            }
+                        }
+                    },
+                    onVerifying: { [weak vmRef] in
+                        Task { @MainActor in
+                            guard let vm = vmRef else { return }
+                            if case .downloading(let activeVer, _) = vm.updateDownloadState, activeVer == ver {
+                                vm.setUpdateDownloadState(.verifying(version: ver))
+                            }
+                        }
+                    }
+                )
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.downloadTask = nil
+                    self.setUpdateDownloadState(.downloaded(version: ver, zipURL: zipURL, sha256Verified: shaVerified))
+                    sdCoreLogMessage("update downloaded: v\(ver) path=\(zipURL.path) sha256=\(shaVerified ? 1 : 0)")
+                    self.showToast(
+                        self.l10n.s("v\(ver) 已下载完成，可一键安装重启", "v\(ver) downloaded — ready to install"),
+                        duration: 5.0
+                    )
+                    self.onUpdateReadyToPresent?()
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.downloadTask = nil
+                    self.setUpdateDownloadState(.idle)
+                    self.showToast(self.l10n.s("已取消下载", "Download canceled"))
+                }
+            } catch {
+                let detail = error.localizedDescription
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.downloadTask = nil
+                    sdCoreLogMessage("update download failed v\(ver): \(detail)")
+                    self.setUpdateDownloadState(.failed(version: ver, message: detail))
+                }
+            }
+        }
+    }
+
+    func cancelUpdateDownload() {
+        downloadTask?.cancel()
+        downloadTask = nil
+        if case .downloading = updateDownloadState {
+            setUpdateDownloadState(.idle)
+        } else if case .verifying = updateDownloadState {
+            setUpdateDownloadState(.idle)
+        }
+    }
+
+    func dismissUpdateCard() {
+        guard !updateDownloadState.isBusy else { return }
+        setUpdateDownloadState(.idle)
+    }
+
+    func revealDownloadedUpdate() {
+        guard case .downloaded(_, let zipURL, _) = updateDownloadState else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([zipURL])
+    }
+
+    func installDownloadedUpdate() {
+        guard case .downloaded(let ver, let zipURL, _) = updateDownloadState else { return }
+        setUpdateDownloadState(.installing(version: ver))
+        showToast(l10n.s("正在解压并更新到 v\(ver)…", "Installing v\(ver)…"), duration: 10.0)
+
+        actionQueue.async { [weak self] in
+            do {
+                let outcome = try ReleaseUpdater.installDownloadedZipAndRelaunch(zipURL: zipURL)
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    switch outcome {
+                    case .relaunching:
+                        sdCoreLogMessage("update v\(ver) staged — terminating to relaunch")
+                        self.showToast(self.l10n.s("更新就绪，正在重启 Skypro…", "Restarting Skypro…"), duration: 3.0)
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        NSApp.terminate(nil)
+                    case .revealInFinder(let url):
+                        self.setUpdateDownloadState(.downloaded(version: ver, zipURL: url, sha256Verified: true))
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        self.showToast(
+                            self.l10n.s("无应用目录写权限，已定位安装包请手动拖入 /Applications", "Reveal in Finder — drag Skypro.app to /Applications"),
+                            duration: 6.0
+                        )
+                    }
+                }
+            } catch {
+                let detail = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    sdCoreLogMessage("update install failed v\(ver): \(detail)")
+                    self.setUpdateDownloadState(.failed(version: ver, message: detail))
+                }
+            }
+        }
+    }
+
+    private func setUpdateDownloadState(_ next: UpdateDownloadState) {
+        let prevShowsCard = updateDownloadState.showsCard
+        let prevCaseChanged: Bool
+        switch (updateDownloadState, next) {
+        case (.downloading, .downloading):
+            prevCaseChanged = false
+        default:
+            prevCaseChanged = (updateDownloadState != next)
+        }
+        updateDownloadState = next
+        if prevShowsCard != next.showsCard || prevCaseChanged {
+            onSnapshotUpdated?(self)
+        }
+    }
+
+    private func presentUpdateAlert(asset: ReleaseAsset) {
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = l10n.s("发现 Skypro 新版本 v\(version)", "Skypro v\(version) is Available")
+        alert.messageText = l10n.s("发现 Skypro 新版本 v\(asset.version)", "Skypro v\(asset.version) is Available")
+        let sizeMB = asset.expectedSize > 0
+            ? String(format: " (%.1f MB)", Double(asset.expectedSize) / (1024.0 * 1024.0))
+            : ""
         alert.informativeText = l10n.s(
-            "当前版本为 v\(appVersion)，建议前往 GitHub Releases 下载最新安装包。",
-            "You are running v\(appVersion). Download the latest release from GitHub Releases."
+            "当前版本为 v\(appVersion)，将使用内置多线程引擎直接下载安装包\(sizeMB)并校验 SHA-256。",
+            "You are running v\(appVersion). Download v\(asset.version)\(sizeMB) directly with the built-in multi-threaded updater."
         )
-        alert.addButton(withTitle: l10n.s("前往下载", "Download"))
+        alert.addButton(withTitle: l10n.s("立即下载", "Download Now"))
         alert.addButton(withTitle: l10n.s("稍后", "Later"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(url)
+            startUpdateDownload()
         }
     }
 
     private enum UpdateCheckResult: Sendable {
-        case updateAvailable(version: String, url: URL)
+        case updateAvailable(ReleaseAsset)
         case upToDate
         case failed(String)
     }
@@ -333,7 +499,7 @@ final class SkyProViewModel: ObservableObject {
         let session = URLSession(configuration: cfg)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: latestReleaseAPIURL)
+        var req = URLRequest(url: ReleaseUpdater.latestReleaseAPIURL)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("Skypro/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
@@ -348,20 +514,8 @@ final class SkyProViewModel: ObservableObject {
             guard (200...299).contains(http.statusCode) else {
                 return .failed("http \(http.statusCode)")
             }
-            let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
-            if AppVersion.isNewer(payload.tag_name, than: currentVersion) {
-                let remoteNorm = AppVersion.normalized(payload.tag_name)
-                let targetURL: URL
-                if let raw = payload.html_url,
-                   let parsed = URL(string: raw),
-                   parsed.scheme?.lowercased() == "https",
-                   parsed.host?.lowercased() == "github.com",
-                   parsed.path.hasPrefix("/tu95/Skypro/") {
-                    targetURL = parsed
-                } else {
-                    targetURL = releasesFallbackURL
-                }
-                return .updateAvailable(version: remoteNorm, url: targetURL)
+            if let asset = try ReleaseUpdater.parseReleaseJSON(data, currentVersion: currentVersion) {
+                return .updateAvailable(asset)
             }
             return .upToDate
         } catch {
@@ -410,16 +564,26 @@ final class SkyProViewModel: ObservableObject {
         }
     }
 
-    func showToast(_ message: String, duration: TimeInterval = 3.5) {
-        if toastMessage != message {
+    func showToast(_ message: String, duration: TimeInterval = 3.5, triggersUpdate: Bool = false) {
+        let wasVisible = !(toastMessage ?? "").isEmpty
+        let changed = (toastMessage != message)
+        if changed {
             toastMessage = message
+        }
+        if toastTriggersUpdate != triggersUpdate {
+            toastTriggersUpdate = triggersUpdate
+        }
+        if !wasVisible || changed {
+            onSnapshotUpdated?(self)
         }
         sdCoreLogMessage("ui: \(message)")
         toastClearTask?.cancel()
         toastClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.toastMessage = nil
+            guard !Task.isCancelled, let self = self else { return }
+            self.toastMessage = nil
+            self.toastTriggersUpdate = false
+            self.onSnapshotUpdated?(self)
         }
     }
 

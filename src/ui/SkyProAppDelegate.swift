@@ -30,6 +30,8 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var mainPanel: SkyproPopoverPanel?
     private var hostingView: NSHostingView<SkyProRootView>?
     private var lastPanelReadyState: Bool?
+    private var lastPanelUpdateCardVisible = false
+    private var lastPanelToastVisible = false
     private var panelLayoutPending = false
     private var workspaceObserver: NSObjectProtocol?
     private var statusWinMoveObserver: NSObjectProtocol?
@@ -69,6 +71,14 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewModel.onSnapshotUpdated = { [weak self] vm in
             self?.inputActivity.update(ready: vm.allReady, inputEnabled: vm.vhidInputEnabled)
             self?.syncMenuAndWindow(vm)
+        }
+        viewModel.onUpdateReadyToPresent = { [weak self] in
+            guard let self = self else { return }
+            if self.mainPanel?.isVisible != true {
+                self.showAnchoredPanel()
+            } else {
+                self.schedulePanelLayout()
+            }
         }
         L10n.shared.onChanged = { [weak self] in
             guard let self = self else { return }
@@ -154,7 +164,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self, let p = self.mainPanel, p.isVisible else { return }
-                guard self.viewModel.allReady && !self.viewModel.isDriverBusy else { return }
+                guard self.viewModel.allReady && !self.viewModel.isDriverBusy && !self.viewModel.isInstallingUpdate else { return }
                 let mouseLoc = NSEvent.mouseLocation
                 if p.frame.contains(mouseLoc) { return }
                 if let btn = self.statusItem?.button, let bw = btn.window {
@@ -400,7 +410,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
 
         if let newVer = vm.availableUpdateVersion {
-            updateMenuItem?.title = l.s("发现新版本 v\(newVer) — 前往下载…", "Update Available v\(newVer) — Download…")
+            updateMenuItem?.title = l.s("发现新版本 v\(newVer) — 立即下载", "Update Available v\(newVer) — Download Now")
             updateMenuItem?.isHidden = false
             updateSepItem?.isHidden = false
         } else {
@@ -432,7 +442,14 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self = self else { return }
             self.panelLayoutPending = false
             guard self.mainPanel?.isVisible == true else { return }
-            self.reanchorPanel(animate: self.lastPanelReadyState != self.viewModel.allReady)
+            let cardVisible = self.viewModel.updateDownloadState.showsCard
+            let toastVisible = !(self.viewModel.toastMessage ?? "").isEmpty
+            let shouldAnimate = (self.lastPanelReadyState != self.viewModel.allReady) ||
+                                (self.lastPanelUpdateCardVisible != cardVisible) ||
+                                (self.lastPanelToastVisible != toastVisible)
+            self.lastPanelUpdateCardVisible = cardVisible
+            self.lastPanelToastVisible = toastVisible
+            self.reanchorPanel(animate: shouldAnimate)
         }
     }
 
@@ -551,7 +568,8 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func onOpenUpdateMenu() {
-        viewModel.openUpdateDownloadPage()
+        showAnchoredPanel()
+        viewModel.startUpdateDownload()
     }
 
     @objc private func onToggleAllMenu() {
