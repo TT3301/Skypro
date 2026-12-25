@@ -88,18 +88,21 @@ struct SkyProRootView: View {
             headerBar
 
             // STRICT GATE LOGIC:
-            // Only reveal the 2 switches AFTER all 3 prerequisites pass.
-            if vm.allReady {
+            // Show disclaimer on first launch (or when opened from menu);
+            // otherwise only reveal the 2 switches AFTER all 3 prerequisites pass.
+            if vm.isDisclaimerVisible {
+                disclaimerCard
+            } else if vm.allReady {
                 unlockedDashboard
             } else {
                 setupGateView
             }
 
-            if vm.updateDownloadState.showsCard {
+            if !vm.isDisclaimerVisible && vm.updateDownloadState.showsCard {
                 updateDownloadCard
             }
 
-            if let toast = vm.toastMessage, !toast.isEmpty {
+            if !vm.isDisclaimerVisible, let toast = vm.toastMessage, !toast.isEmpty {
                 toastBanner(message: toast, triggersUpdate: vm.toastTriggersUpdate && vm.availableUpdateVersion != nil && !vm.updateDownloadState.isBusy)
             }
 
@@ -154,14 +157,12 @@ struct SkyProRootView: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
 
-                    if let newVer = vm.availableUpdateVersion {
+                    if !vm.isDisclaimerVisible, let newVer = vm.availableUpdateVersion {
                         headerUpdatePill(version: newVer)
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                Text(vm.allReady
-                     ? l10n.s("底层镜像 · 内核虚拟 HID", "Window Mirror · Kernel HID")
-                     : l10n.s("完成授权后自动解锁开关", "Complete setup to unlock"))
+                Text(headerSubtitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(SkyTheme.inkSecondary)
                     .lineLimit(1)
@@ -169,10 +170,159 @@ struct SkyProRootView: View {
 
             Spacer(minLength: 4)
 
-            StatusPill(
-                text: vm.allReady ? l10n.s("已就绪", "Ready") : l10n.s("未就绪", "Setup"),
-                ready: vm.allReady
-            )
+            if !vm.disclaimerAccepted {
+                StatusPill(
+                    text: l10n.s("免责声明", "Notice"),
+                    ready: false
+                )
+            } else {
+                StatusPill(
+                    text: vm.allReady ? l10n.s("已就绪", "Ready") : l10n.s("未就绪", "Setup"),
+                    ready: vm.allReady
+                )
+            }
+        }
+    }
+
+    private var headerSubtitle: String {
+        if !vm.disclaimerAccepted {
+            return l10n.s("请阅读并确认使用声明", "Review disclaimer to continue")
+        }
+        if vm.showingDisclaimer {
+            return l10n.s("软件免责声明与中立定位", "Software disclaimer")
+        }
+        return vm.allReady
+            ? l10n.s("底层镜像 · 内核虚拟 HID", "Window Mirror · Kernel HID")
+            : l10n.s("完成授权后自动解锁开关", "Complete setup to unlock")
+    }
+
+    // MARK: - Disclaimer Card (First-Launch Gate & Anytime Viewer)
+
+    private var disclaimerCard: some View {
+        BrightCard {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 6) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SkyTheme.skyBlue)
+                    Text(l10n.s("免责声明", "Disclaimer"))
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(SkyTheme.inkPrimary)
+                    Spacer()
+                }
+
+                Text(l10n.s(
+                    "本软件不针对任何特定软件或平台，仅在 macOS 系统边界提供更底层的通用画面获取与内核虚拟点击输入能力。",
+                    "Skypro does not target any specific third-party software or platform. It only provides lower-level general-purpose screen mirroring and kernel HID input at the macOS boundary."
+                ))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(SkyTheme.skyBlue)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 7.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(SkyTheme.skyBlue.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(SkyTheme.skyBlue.opacity(0.20), lineWidth: 0.8)
+                        )
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    disclaimerBullet(
+                        title: l10n.s("中立通用 · 零 Hook", "Neutral & Zero-Hook"),
+                        detail: l10n.s(
+                            "不针对、不逆向、不注入也不修改任何第三方应用，免关 SIP，100% 本地运行。",
+                            "Never hooks, injects into, reverse-engineers, or modifies any third-party app. SIP stays enabled; 100% local."
+                        )
+                    )
+                    disclaimerBullet(
+                        title: l10n.s("合法合规 · 责任自负", "Lawful Use & Responsibility"),
+                        detail: l10n.s(
+                            "仅供自有设备技术研究、无障碍与合规自动化使用；请自行遵守法律法规及第三方软件条款，一切使用后果由使用者自行承担。",
+                            "For personal research, accessibility, and lawful automation on devices you own. Users are solely responsible for compliance and any consequences."
+                        )
+                    )
+                    disclaimerBullet(
+                        title: l10n.s("开源按「现状」提供", "Provided \"AS IS\" (MIT)"),
+                        detail: l10n.s(
+                            "基于 MIT 协议开源，不对任何特定第三方软件的兼容性或特定用途作担保。",
+                            "Open-sourced under MIT without warranty of any kind or guarantee of compatibility with specific apps."
+                        )
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    if !vm.disclaimerAccepted {
+                        Button(action: { vm.acceptDisclaimer() }) {
+                            Text(l10n.s("同意并继续", "Agree & Continue"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6.5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(SkyTheme.skyBlue)
+                                        .shadow(color: SkyTheme.skyBlue.opacity(0.24), radius: 3, x: 0, y: 1.5)
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: { vm.quitApp() }) {
+                            Text(l10n.s("退出", "Quit"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(SkyTheme.inkSecondary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6.5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(Color.white)
+                                        .overlay(Capsule().strokeBorder(SkyTheme.cardBorder, lineWidth: 1))
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: { vm.closeDisclaimer() }) {
+                            Text(l10n.s("我知道了", "Close"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6.5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(SkyTheme.skyBlue)
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 12.5)
+            .padding(.vertical, 11)
+        }
+    }
+
+    private func disclaimerBullet(title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Circle()
+                .fill(SkyTheme.inkTertiary)
+                .frame(width: 4, height: 4)
+                .padding(.top, 5.5)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(SkyTheme.inkPrimary)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(SkyTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -699,7 +849,7 @@ struct SkyProRootView: View {
 
             Spacer(minLength: 4)
 
-            if !vm.allReady && !vm.screenRecordingReady {
+            if !vm.isDisclaimerVisible && !vm.allReady && !vm.screenRecordingReady {
                 Button(action: { vm.restartApp() }) {
                     Text(l10n.s("重启生效", "Restart"))
                         .font(.system(size: 11, weight: .semibold))
@@ -715,54 +865,56 @@ struct SkyProRootView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            Button(action: { vm.toggleTestLab() }) {
-                HStack(spacing: 3.5) {
-                    Image(systemName: vm.isTestLabRunning ? "xmark.circle.fill" : "scope")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(vm.isTestLabRunning
-                         ? l10n.s("关闭测试", "Close Test")
-                         : l10n.s("测试", "Test"))
-                        .font(.system(size: 11, weight: .semibold))
+            if !vm.isDisclaimerVisible {
+                Button(action: { vm.toggleTestLab() }) {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: vm.isTestLabRunning ? "xmark.circle.fill" : "scope")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(vm.isTestLabRunning
+                             ? l10n.s("关闭测试", "Close Test")
+                             : l10n.s("测试", "Test"))
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(vm.isTestLabRunning ? SkyTheme.crimson : SkyTheme.skyBlue)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(vm.isTestLabRunning ? SkyTheme.crimson.opacity(0.11) : SkyTheme.skyBlue.opacity(0.10))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        vm.isTestLabRunning ? SkyTheme.crimson.opacity(0.28) : Color.clear,
+                                        lineWidth: 0.8
+                                    )
+                            )
+                    )
                 }
-                .foregroundStyle(vm.isTestLabRunning ? SkyTheme.crimson : SkyTheme.skyBlue)
-                .padding(.horizontal, 8.5)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(vm.isTestLabRunning ? SkyTheme.crimson.opacity(0.11) : SkyTheme.skyBlue.opacity(0.10))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    vm.isTestLabRunning ? SkyTheme.crimson.opacity(0.28) : Color.clear,
-                                    lineWidth: 0.8
-                                )
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(vm.isTestLabRunning
-                  ? l10n.s("关闭内置测试窗口", "Close built-in test window")
-                  : l10n.s("打开内置测试窗口（防截屏与 HID 来源对比）", "Open built-in test window (anti-screenshot & HID source detector)"))
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(vm.isTestLabRunning
+                      ? l10n.s("关闭内置测试窗口", "Close built-in test window")
+                      : l10n.s("打开内置测试窗口（防截屏与 HID 来源对比）", "Open built-in test window (anti-screenshot & HID source detector)"))
 
-            Button(action: { vm.copyRecentLogs() }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .medium))
-                    Text(l10n.s("复制日志", "Copy Logs"))
-                        .font(.system(size: 11, weight: .medium))
+                Button(action: { vm.copyRecentLogs() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(l10n.s("复制日志", "Copy Logs"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(SkyTheme.inkSecondary)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white)
+                            .overlay(Capsule().strokeBorder(SkyTheme.cardBorder, lineWidth: 1))
+                    )
                 }
-                .foregroundStyle(SkyTheme.inkSecondary)
-                .padding(.horizontal, 8.5)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.white)
-                        .overlay(Capsule().strokeBorder(SkyTheme.cardBorder, lineWidth: 1))
-                )
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
 
             Menu {
                 if let newVer = vm.availableUpdateVersion {
@@ -801,6 +953,11 @@ struct SkyProRootView: View {
                         }
                     }
                 }
+
+                Button(l10n.s("免责声明", "Disclaimer")) {
+                    vm.openDisclaimer()
+                }
+                .disabled(vm.isDisclaimerVisible)
 
                 Button(l10n.s("检查更新…", "Check for Updates…")) {
                     vm.checkForUpdates(userInitiated: true)
@@ -843,88 +1000,102 @@ struct SkyProRootView: View {
 
     @ViewBuilder
     private var footerLeadingStatus: some View {
-        let compactFooter = (!vm.allReady && !vm.screenRecordingReady)
-        if let newVer = vm.availableUpdateVersion {
-            switch vm.updateDownloadState {
-            case .idle:
-                Button(action: { vm.startUpdateDownload() }) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 10.5))
-                        Text(compactFooter
-                             ? l10n.s("更新", "Update")
-                             : l10n.s("下载 v\(newVer)", "Update v\(newVer)"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(SkyTheme.skyBlue)
-                    .padding(.horizontal, 7.5)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(SkyTheme.skyBlue.opacity(0.10))
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .help(l10n.s("点击内置多线程直接下载 Skypro v\(newVer)", "Click to download Skypro v\(newVer) directly"))
-            case .downloading(_, let p):
-                Text(compactFooter
-                     ? "\(Int((p.fraction * 100.0).rounded()))%"
-                     : l10n.s("下载中 \(Int((p.fraction * 100.0).rounded()))%", "Downloading \(Int((p.fraction * 100.0).rounded()))%"))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(SkyTheme.skyBlue)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            case .verifying:
-                Text(l10n.s("校验中", "Verifying"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(SkyTheme.indigo)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            case .downloaded:
-                Button(action: { vm.installDownloadedUpdate() }) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                        Text(compactFooter
-                             ? l10n.s("安装", "Install")
-                             : l10n.s("安装 v\(newVer)", "Install v\(newVer)"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(SkyTheme.emerald)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-            case .installing:
-                Text(l10n.s("安装中", "Installing"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(SkyTheme.emerald)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            case .failed:
-                Button(action: { vm.startUpdateDownload() }) {
-                    Text(compactFooter ? l10n.s("重试", "Retry") : l10n.s("下载失败 · 重试", "Failed · Retry"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(SkyTheme.crimson)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-            }
-        } else {
-            Text(footerStatusText)
+        if !vm.disclaimerAccepted {
+            Text(l10n.s("MIT 开源 · 100% 本地运行", "MIT Open Source · 100% Local"))
                 .font(.system(size: 11))
                 .foregroundStyle(SkyTheme.inkSecondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+        } else if vm.showingDisclaimer {
+            Text(l10n.s("MIT 开源 · 100% 本地运行", "MIT Open Source · 100% Local"))
+                .font(.system(size: 11))
+                .foregroundStyle(SkyTheme.inkSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        } else {
+            let compactFooter = (!vm.allReady && !vm.screenRecordingReady)
+            if let newVer = vm.availableUpdateVersion {
+                switch vm.updateDownloadState {
+                case .idle:
+                    Button(action: { vm.startUpdateDownload() }) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 10.5))
+                            Text(compactFooter
+                                 ? l10n.s("更新", "Update")
+                                 : l10n.s("下载 v\(newVer)", "Update v\(newVer)"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SkyTheme.skyBlue)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(SkyTheme.skyBlue.opacity(0.10))
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(l10n.s("点击内置多线程直接下载 Skypro v\(newVer)", "Click to download Skypro v\(newVer) directly"))
+                case .downloading(_, let p):
+                    Text(compactFooter
+                         ? "\(Int((p.fraction * 100.0).rounded()))%"
+                         : l10n.s("下载中 \(Int((p.fraction * 100.0).rounded()))%", "Downloading \(Int((p.fraction * 100.0).rounded()))%"))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(SkyTheme.skyBlue)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                case .verifying:
+                    Text(l10n.s("校验中", "Verifying"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(SkyTheme.indigo)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                case .downloaded:
+                    Button(action: { vm.installDownloadedUpdate() }) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                            Text(compactFooter
+                                 ? l10n.s("安装", "Install")
+                                 : l10n.s("安装 v\(newVer)", "Install v\(newVer)"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SkyTheme.emerald)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                case .installing:
+                    Text(l10n.s("安装中", "Installing"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(SkyTheme.emerald)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                case .failed:
+                    Button(action: { vm.startUpdateDownload() }) {
+                        Text(compactFooter ? l10n.s("重试", "Retry") : l10n.s("下载失败 · 重试", "Failed · Retry"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(SkyTheme.crimson)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                Text(footerStatusText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(SkyTheme.inkSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
         }
     }
 

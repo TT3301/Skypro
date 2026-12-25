@@ -11,6 +11,17 @@ enum MenuBarFillState: Equatable {
 @MainActor
 final class SkyProViewModel: ObservableObject {
     let appVersion: String = AppVersion.current
+    static let currentDisclaimerVersion = 1
+    private static let disclaimerAcceptedKey = "SDDisclaimerAcceptedVersion"
+
+    @Published var disclaimerAccepted: Bool = {
+        UserDefaults.standard.integer(forKey: "SDDisclaimerAcceptedVersion") >= 1
+    }()
+    @Published var showingDisclaimer = false
+
+    var isDisclaimerVisible: Bool {
+        !disclaimerAccepted || showingDisclaimer
+    }
 
     @Published var screenRecordingReady = false
     @Published var accessibilityReady = false
@@ -43,6 +54,7 @@ final class SkyProViewModel: ObservableObject {
 
     var onSnapshotUpdated: ((SkyProViewModel) -> Void)?
     var onUpdateReadyToPresent: (() -> Void)?
+    var onDisclaimerAccepted: (() -> Void)?
 
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
@@ -206,6 +218,27 @@ final class SkyProViewModel: ObservableObject {
         if !screenRecordingReady && screenRecAuthPending && !autoRestartTriggered && !tccProbeInFlight && (pollTickCount % 4 == 0) {
             probeFreshScreenRecordingGrant()
         }
+    }
+
+    func acceptDisclaimer() {
+        UserDefaults.standard.set(Self.currentDisclaimerVersion, forKey: Self.disclaimerAcceptedKey)
+        disclaimerAccepted = true
+        showingDisclaimer = false
+        sdCoreLogMessage("disclaimer v\(Self.currentDisclaimerVersion) accepted")
+        onSnapshotUpdated?(self)
+        onDisclaimerAccepted?()
+    }
+
+    func openDisclaimer() {
+        guard !showingDisclaimer else { return }
+        showingDisclaimer = true
+        onSnapshotUpdated?(self)
+    }
+
+    func closeDisclaimer() {
+        guard disclaimerAccepted, showingDisclaimer else { return }
+        showingDisclaimer = false
+        onSnapshotUpdated?(self)
     }
 
     func manualRefresh() {
@@ -481,6 +514,7 @@ final class SkyProViewModel: ObservableObject {
         alert.addButton(withTitle: l10n.s("稍后", "Later"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
+            onUpdateReadyToPresent?()
             startUpdateDownload()
         }
     }

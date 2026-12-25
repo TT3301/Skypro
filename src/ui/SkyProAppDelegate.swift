@@ -32,6 +32,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var lastPanelReadyState: Bool?
     private var lastPanelUpdateCardVisible = false
     private var lastPanelToastVisible = false
+    private var lastPanelDisclaimerVisible = false
     private var panelLayoutPending = false
     private var workspaceObserver: NSObjectProtocol?
     private var statusWinMoveObserver: NSObjectProtocol?
@@ -58,19 +59,18 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
 
-        // Actively request missing OS permissions on startup
-        var snap = SkyProStatusSnapshot()
-        sdCorePollSnapshot(&snap)
-        if snap.screenRecordingGranted == 0 {
-            sdCoreRequestScreenRecordingPermission()
-        }
-        if snap.accessibilityGranted == 0 {
-            sdCoreRequestAccessibilityPermission()
+        // Actively request missing OS permissions on startup (deferred until disclaimer is accepted)
+        if viewModel.disclaimerAccepted {
+            requestMissingPermissionsIfNeeded()
         }
 
         viewModel.onSnapshotUpdated = { [weak self] vm in
             self?.inputActivity.update(ready: vm.allReady, inputEnabled: vm.vhidInputEnabled)
             self?.syncMenuAndWindow(vm)
+        }
+        viewModel.onDisclaimerAccepted = { [weak self] in
+            self?.requestMissingPermissionsIfNeeded()
+            self?.viewModel.refreshNow(forceNotify: true)
         }
         viewModel.onUpdateReadyToPresent = { [weak self] in
             guard let self = self else { return }
@@ -159,12 +159,23 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    private func requestMissingPermissionsIfNeeded() {
+        var snap = SkyProStatusSnapshot()
+        sdCorePollSnapshot(&snap)
+        if snap.screenRecordingGranted == 0 {
+            sdCoreRequestScreenRecordingPermission()
+        }
+        if snap.accessibilityGranted == 0 {
+            sdCoreRequestAccessibilityPermission()
+        }
+    }
+
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self, let p = self.mainPanel, p.isVisible else { return }
-                guard self.viewModel.allReady && !self.viewModel.isDriverBusy && !self.viewModel.isInstallingUpdate else { return }
+                guard self.viewModel.allReady && !self.viewModel.isDriverBusy && !self.viewModel.isInstallingUpdate && !self.viewModel.isDisclaimerVisible else { return }
                 let mouseLoc = NSEvent.mouseLocation
                 if p.frame.contains(mouseLoc) { return }
                 if let btn = self.statusItem?.button, let bw = btn.window {
@@ -444,11 +455,14 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard self.mainPanel?.isVisible == true else { return }
             let cardVisible = self.viewModel.updateDownloadState.showsCard
             let toastVisible = !(self.viewModel.toastMessage ?? "").isEmpty
+            let disclaimerVisible = self.viewModel.isDisclaimerVisible
             let shouldAnimate = (self.lastPanelReadyState != self.viewModel.allReady) ||
                                 (self.lastPanelUpdateCardVisible != cardVisible) ||
-                                (self.lastPanelToastVisible != toastVisible)
+                                (self.lastPanelToastVisible != toastVisible) ||
+                                (self.lastPanelDisclaimerVisible != disclaimerVisible)
             self.lastPanelUpdateCardVisible = cardVisible
             self.lastPanelToastVisible = toastVisible
+            self.lastPanelDisclaimerVisible = disclaimerVisible
             self.reanchorPanel(animate: shouldAnimate)
         }
     }
@@ -573,7 +587,7 @@ final class SkyProAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func onToggleAllMenu() {
-        guard viewModel.allReady else { showAnchoredPanel(); return }
+        guard viewModel.disclaimerAccepted && viewModel.allReady else { showAnchoredPanel(); return }
         viewModel.toggleAllProtection()
     }
 

@@ -11,6 +11,7 @@
 [![Arch](https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-2563EB)](#supported-macos--requirements)
 [![Input](https://img.shields.io/badge/Input-Kernel%20DriverKit%20Virtual%20HID-0D9488)](#architecture)
 [![License](https://img.shields.io/badge/License-MIT-4F46E5)](LICENSE)
+[![Disclaimer](https://img.shields.io/badge/Notice-Disclaimer-64748B)](#disclaimer)
 
 [简体中文](README.md) | **English**
 
@@ -58,9 +59,19 @@
 
 ---
 
+## Disclaimer
+
+> **Skypro does not target any specific third-party application or platform. It only provides lower-level general-purpose screen capture mirroring and kernel HID input capabilities.**
+
+1. **Neutral, General-Purpose Scope** — Skypro is a general-purpose macOS system utility. It **does not target, tailor to, reverse-engineer, hook, inject into, or modify any specific third-party software or service**. Solely with the user's explicit macOS permissions (Screen Recording, Accessibility, and an Apple-notarized Kernel Virtual HID driver), it provides lower-level window frame mirroring and kernel virtual HID pointer/keyboard event relay at the OS boundary—with SIP enabled and 100% local execution.
+2. **Lawful Use & User Responsibility** — This project is intended strictly for personal technical research, accessibility assistance, and lawful desktop automation testing on devices you own or are authorized to use. Users are solely responsible for complying with applicable laws and the terms of service of any software or platform they interact with. The authors and contributors assume no liability for any direct or indirect consequences (including account restrictions, service suspension, data loss, or third-party disputes) arising from use or misuse of this software.
+3. **Provided "AS IS"** — Skypro is open-sourced under the MIT License on an "AS IS" basis, without warranty of any kind, express or implied, including compatibility with any specific third-party application.
+
+---
+
 ## Quick Start
 
-1. Download **`Skypro-v0.0.6-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
+1. Download **`Skypro-v0.0.7-macOS-arm64.zip`** from [Releases](https://github.com/tu95/Skypro/releases), unzip, and drag to `/Applications`.
 2. Launch `Skypro.app`, grant **Screen Recording** & **Accessibility**, and click **Install** for the Kernel Virtual HID driver.
 3. Approve the driver in **System Settings → General → Login Items & Extensions → Driver Extensions**, then click **Test** in the panel to verify anti-screenshot and kernel HID before/after yourself.
 
